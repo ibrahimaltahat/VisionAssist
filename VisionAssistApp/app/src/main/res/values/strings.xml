@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">VisionAssist AI</string>
+    <string name="hud_title">VisionAssist AI — Slice 1 Diagnostics</string>
+    <string name="action_start_vision">Start Vision</string>
+    <string name="action_stop_vision">Stop Vision</string>
+    <string name="action_grant_camera">Grant Camera Permission</string>
+    <string name="camera_permission_rationale">Camera access is required for real-time on-device obstacle detection. Frames stay in transient memory only.</string>
+    <string name="status_no_hazards">Clear path — no hazards</string>
+    <string name="status_camera_stopped">Vision pipeline stopped</string>
+</resources>
