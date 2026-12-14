@@ -1,10 +1,17 @@
 <resources>
     <string name="app_name">VisionAssist AI</string>
-    <string name="hud_title">VisionAssist AI — Slice 1 Diagnostics</string>
+    <string name="hud_title">VisionAssist AI — Slice 2</string>
     <string name="action_start_vision">Start Vision</string>
     <string name="action_stop_vision">Stop Vision</string>
-    <string name="action_grant_camera">Grant Camera Permission</string>
+    <string name="action_grant_camera">Grant Camera</string>
+    <string name="action_grant_mic">Grant Mic</string>
+    <string name="action_start_wake_word">Start Wake-Word</string>
+    <string name="action_stop_wake_word">Stop Wake-Word</string>
+    <string name="action_simulate_nav_cue">Sim Nav Cue</string>
+    <string name="action_simulate_tts_fail_off">Sim TTS Failure</string>
+    <string name="action_simulate_tts_fail_on">TTS Fail: ON</string>
     <string name="camera_permission_rationale">Camera access is required for real-time on-device obstacle detection. Frames stay in transient memory only.</string>
     <string name="status_no_hazards">Clear path — no hazards</string>
     <string name="status_camera_stopped">Vision pipeline stopped</string>
+    <string name="status_tts_idle">No speech output yet</string>
 </resources>

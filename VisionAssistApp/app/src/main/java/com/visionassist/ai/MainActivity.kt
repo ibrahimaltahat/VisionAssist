@@ -13,6 +13,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -43,30 +44,124 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.lifecycleScope
+import com.visionassist.ai.audio.AndroidTtsEngine
+import com.visionassist.ai.audio.AudioPriorityManager
+import com.visionassist.ai.audio.DefaultAudioPriorityManager
+import com.visionassist.ai.audio.HapticFallbackController
 import com.visionassist.ai.core.AppSessionState
+import com.visionassist.ai.core.DestinationCandidate
 import com.visionassist.ai.core.FaultEvent
 import com.visionassist.ai.core.VisionFrameResult
+import com.visionassist.ai.core.VoiceLocaleConfig
 import com.visionassist.ai.fault.PermissionFaultHandler
 import com.visionassist.ai.fault.ThermalThrottleState
+import com.visionassist.ai.navigation.NavigationEngine
+import com.visionassist.ai.navigation.Slice2StubNavigationEngine
 import com.visionassist.ai.ui.theme.VisionAssistAppTheme
 import com.visionassist.ai.vision.CameraVisionPipeline
 import com.visionassist.ai.vision.ObstacleAnalyzer
+import com.visionassist.ai.voice.AndroidSttEngine
+import com.visionassist.ai.voice.DefaultVoiceController
+import com.visionassist.ai.voice.SessionLifecycleCallbacks
+import com.visionassist.ai.voice.VoiceController
+import com.visionassist.ai.voice.VoskWakeWordEngine
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
 
-    private val faultHandler by lazy { PermissionFaultHandler() }
-    private val visionPipeline by lazy { CameraVisionPipeline(applicationContext, faultHandler) }
+    private val localeConfig = VoiceLocaleConfig.EN_US
+    private val faultHandler by lazy { PermissionFaultHandler(localeConfig = localeConfig) }
+
+    private val ttsEngine by lazy { AndroidTtsEngine(applicationContext) }
+    private val hapticsController by lazy { HapticFallbackController(applicationContext) }
+
+    private val audioPriorityManager: AudioPriorityManager by lazy {
+        DefaultAudioPriorityManager(
+            ttsPort = ttsEngine,
+            hapticsPort = hapticsController,
+            faultHandler = faultHandler,
+            localeConfig = localeConfig
+        )
+    }
+
+    private val navigationEngine: NavigationEngine by lazy {
+        Slice2StubNavigationEngine(
+            audioPriorityManager = audioPriorityManager,
+            localeConfig = localeConfig
+        )
+    }
+
+    private val visionPipeline by lazy {
+        CameraVisionPipeline(
+            context = applicationContext,
+            faultHandler = faultHandler,
+            audioPriorityManager = audioPriorityManager
+        )
+    }
+
+    private val voskEngine by lazy {
+        VoskWakeWordEngine(
+            context = applicationContext,
+            localeConfig = localeConfig
+        )
+    }
+
+    private val sttEngine by lazy {
+        AndroidSttEngine(context = applicationContext)
+    }
+
+    @Volatile
+    private var boundPreviewView: PreviewView? = null
+
+    private val sessionCallbacks = object : SessionLifecycleCallbacks {
+        override fun onStartActiveSession(destination: DestinationCandidate) {
+            runOnUiThread {
+                val preview = boundPreviewView
+                if (preview != null && faultHandler.refreshCameraPermission(this@MainActivity)) {
+                    visionPipeline.start(this@MainActivity, preview)
+                }
+            }
+        }
+
+        override fun onStopActiveSession() {
+            runOnUiThread {
+                visionPipeline.stop()
+            }
+        }
+
+        override fun onExitRequested() {
+            runOnUiThread {
+                visionPipeline.stop()
+                navigationEngine.stopNavigation()
+            }
+        }
+    }
+
+    private val voiceController: VoiceController by lazy {
+        DefaultVoiceController(
+            wakeWordPort = voskEngine,
+            sttPort = sttEngine,
+            audioPriorityManager = audioPriorityManager,
+            navigationEngine = navigationEngine,
+            faultHandler = faultHandler,
+            sessionCallbacks = sessionCallbacks,
+            scope = lifecycleScope,
+            localeConfig = localeConfig
+        )
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        faultHandler.refreshCameraPermission(this)
+        faultHandler.refreshPermissions(this)
         faultHandler.startThermalMonitoring(this)
+        audioPriorityManager.initialize()
 
         setContent {
             VisionAssistAppTheme(darkTheme = true) {
@@ -74,9 +169,13 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = Color(0xFF0E1116)
                 ) {
-                    VisionDiagnosticScreen(
+                    VisionAssistDiagnosticScreen(
                         faultHandler = faultHandler,
-                        visionPipeline = visionPipeline
+                        visionPipeline = visionPipeline,
+                        audioPriorityManager = audioPriorityManager,
+                        voiceController = voiceController,
+                        navigationEngine = navigationEngine,
+                        onPreviewViewBound = { boundPreviewView = it }
                     )
                 }
             }
@@ -86,28 +185,47 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         visionPipeline.stop()
+        voiceController.stopListening()
     }
 
     override fun onDestroy() {
+        boundPreviewView = null
         faultHandler.stopThermalMonitoring()
+        voiceController.shutdown()
         visionPipeline.shutdown()
+        audioPriorityManager.shutdown()
         super.onDestroy()
     }
 }
 
 @Composable
-private fun VisionDiagnosticScreen(
+private fun VisionAssistDiagnosticScreen(
     faultHandler: PermissionFaultHandler,
-    visionPipeline: CameraVisionPipeline
+    visionPipeline: CameraVisionPipeline,
+    audioPriorityManager: AudioPriorityManager,
+    voiceController: VoiceController,
+    navigationEngine: NavigationEngine,
+    onPreviewViewBound: (PreviewView?) -> Unit
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
     val cameraGranted by faultHandler.cameraPermissionGranted.collectAsState()
+    val micGranted by faultHandler.micPermissionGranted.collectAsState()
     val thermalState by faultHandler.thermalState.collectAsState()
     val latestFault by faultHandler.latestFault.collectAsState()
-    val sessionState by visionPipeline.sessionState.collectAsState()
+
+    val visionSessionState by visionPipeline.sessionState.collectAsState()
     val latestFrame by visionPipeline.latestFrame.collectAsState()
+
+    val voiceSessionState by voiceController.sessionState.collectAsState()
+    val wakeWordListening by voiceController.isListening.collectAsState()
+    val activeDestination by voiceController.activeDestination.collectAsState()
+
+    val lastSpokenText by audioPriorityManager.lastSpokenText.collectAsState()
+    val isHighPriorityActive by audioPriorityManager.isHighPriorityActive.collectAsState()
+    val isTtsHealthy by audioPriorityManager.isTtsHealthy.collectAsState()
+    val simulatedTtsFailure by audioPriorityManager.simulatedTtsFailure.collectAsState()
 
     val previewView = remember(context) {
         PreviewView(context).apply {
@@ -116,31 +234,62 @@ private fun VisionDiagnosticScreen(
         }
     }
 
-    val permissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        faultHandler.onCameraPermissionResult(granted)
-        if (granted) {
-            visionPipeline.start(lifecycleOwner, previewView)
+    val permissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        if (Manifest.permission.CAMERA in results) {
+            val granted = results[Manifest.permission.CAMERA] == true
+            val prompt = faultHandler.onCameraPermissionResult(granted)
+            if (granted) {
+                visionPipeline.start(lifecycleOwner, previewView)
+            } else if (prompt != null) {
+                audioPriorityManager.announceSystemPrompt(prompt, flush = false)
+            }
+        }
+        if (Manifest.permission.RECORD_AUDIO in results) {
+            val granted = results[Manifest.permission.RECORD_AUDIO] == true
+            val prompt = faultHandler.onMicPermissionResult(granted)
+            if (granted) {
+                voiceController.startWakeWordListening()
+            } else if (prompt != null) {
+                audioPriorityManager.announceSystemPrompt(prompt, flush = false)
+            }
         }
     }
 
     LaunchedEffect(Unit) {
-        val granted = faultHandler.refreshCameraPermission(context)
-        if (granted) {
+        val camOk = faultHandler.refreshCameraPermission(context)
+        val micOk = faultHandler.refreshMicPermission(context)
+
+        val missing = buildList {
+            if (!camOk) add(Manifest.permission.CAMERA)
+            if (!micOk) add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (camOk) {
             visionPipeline.start(lifecycleOwner, previewView)
-        } else {
-            permissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+        if (micOk) {
+            voiceController.startWakeWordListening()
+        }
+        if (missing.isNotEmpty()) {
+            permissionsLauncher.launch(missing.toTypedArray())
         }
     }
 
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, previewView) {
+        onPreviewViewBound(previewView)
         onDispose {
+            onPreviewViewBound(null)
             visionPipeline.stop()
+            voiceController.stopListening()
         }
     }
 
-    val isActive = sessionState == AppSessionState.VISION_ACTIVE
+    val isVisionActive = visionSessionState == AppSessionState.VISION_ACTIVE
+    val displaySessionState = resolveDisplaySessionState(
+        voiceState = voiceSessionState,
+        visionState = visionSessionState
+    )
 
     Box(modifier = Modifier.fillMaxSize()) {
         if (cameraGranted) {
@@ -148,7 +297,7 @@ private fun VisionDiagnosticScreen(
                 factory = { previewView },
                 modifier = Modifier.fillMaxSize()
             )
-            if (isActive) {
+            if (isVisionActive) {
                 SpatialZoneOverlay(modifier = Modifier.fillMaxSize())
             } else {
                 Box(
@@ -184,57 +333,80 @@ private fun VisionDiagnosticScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .safeDrawingPadding()
-                .padding(16.dp),
+                .padding(14.dp),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            TopObstacleHudCard(
-                sessionState = sessionState,
-                latestFrame = latestFrame
+            TopStatusHudCard(
+                sessionState = displaySessionState,
+                latestFrame = latestFrame,
+                lastSpokenText = lastSpokenText,
+                isHighPriorityActive = isHighPriorityActive,
+                activeDestination = activeDestination,
+                cameraGranted = cameraGranted,
+                micGranted = micGranted,
+                isTtsHealthy = isTtsHealthy
             )
 
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 MetricsHudCard(
                     latestFrame = latestFrame,
                     thermalState = thermalState,
                     latestFault = latestFault
                 )
 
-                val buttonText = when {
-                    !cameraGranted -> stringResource(R.string.action_grant_camera)
-                    isActive -> stringResource(R.string.action_stop_vision)
-                    else -> stringResource(R.string.action_start_vision)
-                }
-                val buttonColor = when {
-                    !cameraGranted -> Color(0xFF1D4ED8)
-                    isActive -> Color(0xFFDC2626)
-                    else -> Color(0xFF15803D)
-                }
-
-                Button(
-                    onClick = {
+                DiagnosticControlsRow(
+                    cameraGranted = cameraGranted,
+                    micGranted = micGranted,
+                    isVisionActive = isVisionActive,
+                    wakeWordListening = wakeWordListening,
+                    simulatedTtsFailure = simulatedTtsFailure,
+                    onToggleVision = {
                         when {
-                            !cameraGranted -> permissionLauncher.launch(Manifest.permission.CAMERA)
-                            isActive -> visionPipeline.stop()
+                            !cameraGranted -> permissionsLauncher.launch(arrayOf(Manifest.permission.CAMERA))
+                            isVisionActive -> visionPipeline.stop()
                             else -> visionPipeline.start(lifecycleOwner, previewView)
                         }
                     },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(56.dp)
-                        .semantics { contentDescription = buttonText },
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = buttonColor)
-                ) {
-                    Text(
-                        text = buttonText,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White
-                    )
-                }
+                    onToggleWakeWord = {
+                        when {
+                            !micGranted -> permissionsLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                            wakeWordListening -> voiceController.stopListening()
+                            else -> voiceController.startWakeWordListening()
+                        }
+                    },
+                    onSimulateNavCue = {
+                        navigationEngine.emitSimulatedNextCue()
+                    },
+                    onToggleSimulateTtsFailure = {
+                        audioPriorityManager.setSimulatedTtsFailure(!simulatedTtsFailure)
+                    }
+                )
             }
         }
     }
+}
+
+private fun resolveDisplaySessionState(
+    voiceState: AppSessionState,
+    visionState: AppSessionState
+): AppSessionState = when {
+    voiceState == AppSessionState.ACTIVE_SESSION -> AppSessionState.ACTIVE_SESSION
+    voiceState == AppSessionState.CAPTURING_DESTINATION -> AppSessionState.CAPTURING_DESTINATION
+    voiceState == AppSessionState.CONFIRMING -> AppSessionState.CONFIRMING
+    voiceState == AppSessionState.FAULT || visionState == AppSessionState.FAULT -> AppSessionState.FAULT
+    voiceState == AppSessionState.LISTENING_WAKE_WORD -> AppSessionState.LISTENING_WAKE_WORD
+    visionState == AppSessionState.VISION_ACTIVE -> AppSessionState.VISION_ACTIVE
+    else -> AppSessionState.IDLE
+}
+
+private fun formatSessionStateLabel(state: AppSessionState): String = when (state) {
+    AppSessionState.IDLE -> "Idle"
+    AppSessionState.LISTENING_WAKE_WORD, AppSessionState.LISTENING -> "Listening Wake-Word"
+    AppSessionState.CAPTURING_DESTINATION -> "Capturing Destination"
+    AppSessionState.CONFIRMING -> "Confirming"
+    AppSessionState.ACTIVE_SESSION, AppSessionState.NAVIGATING -> "Active Session"
+    AppSessionState.VISION_ACTIVE -> "Vision Active"
+    AppSessionState.FAULT -> "Fault"
 }
 
 @Composable
@@ -259,9 +431,15 @@ private fun SpatialZoneOverlay(modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun TopObstacleHudCard(
+private fun TopStatusHudCard(
     sessionState: AppSessionState,
-    latestFrame: VisionFrameResult?
+    latestFrame: VisionFrameResult?,
+    lastSpokenText: String,
+    isHighPriorityActive: Boolean,
+    activeDestination: DestinationCandidate?,
+    cameraGranted: Boolean,
+    micGranted: Boolean,
+    isTtsHealthy: Boolean
 ) {
     val top = latestFrame?.topObstacle
     val obstacleSummary = if (top != null) {
@@ -270,17 +448,19 @@ private fun TopObstacleHudCard(
     } else {
         stringResource(R.string.status_no_hazards)
     }
+    val stateLabel = formatSessionStateLabel(sessionState)
+    val ttsDisplay = lastSpokenText.ifBlank { stringResource(R.string.status_tts_idle) }
 
     Card(
         modifier = Modifier
             .fillMaxWidth()
             .semantics {
-                contentDescription = "Session ${sessionState.name}. Top obstacle: $obstacleSummary"
+                contentDescription = "Session $stateLabel. Top obstacle: $obstacleSummary. Last speech: $ttsDisplay"
             },
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = Color(0xDD111827))
+        colors = CardDefaults.cardColors(containerColor = Color(0xE0111827))
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
+        Column(modifier = Modifier.padding(14.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -293,33 +473,83 @@ private fun TopObstacleHudCard(
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = sessionState.name,
+                    text = stateLabel,
                     style = MaterialTheme.typography.labelMedium,
                     color = when (sessionState) {
+                        AppSessionState.ACTIVE_SESSION,
                         AppSessionState.VISION_ACTIVE -> Color(0xFF4ADE80)
+                        AppSessionState.CAPTURING_DESTINATION,
+                        AppSessionState.CONFIRMING -> Color(0xFF38BDF8)
                         AppSessionState.FAULT -> Color(0xFFF87171)
                         else -> Color(0xFFFACC15)
                     },
                     fontWeight = FontWeight.Bold
                 )
             }
-            Spacer(modifier = Modifier.height(8.dp))
+
+            Spacer(modifier = Modifier.height(6.dp))
+
             Text(
                 text = obstacleSummary,
                 style = MaterialTheme.typography.titleLarge,
                 color = if (top != null) Color(0xFFFDE047) else Color.White,
-                fontWeight = FontWeight.Bold
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
-            if (latestFrame != null) {
-                Spacer(modifier = Modifier.height(4.dp))
+
+            Spacer(modifier = Modifier.height(4.dp))
+
+            Text(
+                text = if (isHighPriorityActive) "TTS [HIGH]: $ttsDisplay" else "TTS: $ttsDisplay",
+                style = MaterialTheme.typography.bodySmall,
+                color = if (isHighPriorityActive) Color(0xFFFCA5A5) else Color(0xFFE5E7EB),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+
+            if (activeDestination != null) {
+                Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "Active hazards: ${latestFrame.obstacles.size}",
+                    text = "Destination: ${activeDestination.resolvedName}",
                     style = MaterialTheme.typography.bodySmall,
-                    color = Color(0xFFD1D5DB)
+                    color = Color(0xFF86EFAC),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                StatusPill(
+                    label = if (cameraGranted) "CAM: OK" else "CAM: DENIED",
+                    healthy = cameraGranted
+                )
+                StatusPill(
+                    label = if (micGranted) "MIC: OK" else "MIC: DENIED",
+                    healthy = micGranted
+                )
+                StatusPill(
+                    label = if (isTtsHealthy) "TTS: OK" else "TTS: HAPTIC",
+                    healthy = isTtsHealthy
                 )
             }
         }
     }
+}
+
+@Composable
+private fun StatusPill(label: String, healthy: Boolean) {
+    Text(
+        text = label,
+        style = MaterialTheme.typography.labelSmall,
+        fontWeight = FontWeight.Bold,
+        color = if (healthy) Color(0xFF4ADE80) else Color(0xFFF87171)
+    )
 }
 
 @Composable
@@ -346,11 +576,11 @@ private fun MetricsHudCard(
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = Color(0xDD111827))
+        colors = CardDefaults.cardColors(containerColor = Color(0xE0111827))
     ) {
         Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -386,10 +616,114 @@ private fun MetricsHudCard(
                 Text(
                     text = "Fault [${latestFault.source.name}]: ${latestFault.message}",
                     style = MaterialTheme.typography.bodySmall,
-                    color = Color(0xFFFCA5A5)
+                    color = Color(0xFFFCA5A5),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun DiagnosticControlsRow(
+    cameraGranted: Boolean,
+    micGranted: Boolean,
+    isVisionActive: Boolean,
+    wakeWordListening: Boolean,
+    simulatedTtsFailure: Boolean,
+    onToggleVision: () -> Unit,
+    onToggleWakeWord: () -> Unit,
+    onSimulateNavCue: () -> Unit,
+    onToggleSimulateTtsFailure: () -> Unit
+) {
+    val visionLabel = when {
+        !cameraGranted -> stringResource(R.string.action_grant_camera)
+        isVisionActive -> stringResource(R.string.action_stop_vision)
+        else -> stringResource(R.string.action_start_vision)
+    }
+    val wakeLabel = when {
+        !micGranted -> stringResource(R.string.action_grant_mic)
+        wakeWordListening -> stringResource(R.string.action_stop_wake_word)
+        else -> stringResource(R.string.action_start_wake_word)
+    }
+    val navCueLabel = stringResource(R.string.action_simulate_nav_cue)
+    val ttsFailLabel = if (simulatedTtsFailure) {
+        stringResource(R.string.action_simulate_tts_fail_on)
+    } else {
+        stringResource(R.string.action_simulate_tts_fail_off)
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            DiagnosticButton(
+                text = visionLabel,
+                containerColor = when {
+                    !cameraGranted -> Color(0xFF1D4ED8)
+                    isVisionActive -> Color(0xFFDC2626)
+                    else -> Color(0xFF15803D)
+                },
+                modifier = Modifier.weight(1f),
+                onClick = onToggleVision
+            )
+            DiagnosticButton(
+                text = wakeLabel,
+                containerColor = when {
+                    !micGranted -> Color(0xFF1D4ED8)
+                    wakeWordListening -> Color(0xFF0E7490)
+                    else -> Color(0xFF374151)
+                },
+                modifier = Modifier.weight(1f),
+                onClick = onToggleWakeWord
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            DiagnosticButton(
+                text = navCueLabel,
+                containerColor = Color(0xFF4338CA),
+                modifier = Modifier.weight(1f),
+                onClick = onSimulateNavCue
+            )
+            DiagnosticButton(
+                text = ttsFailLabel,
+                containerColor = if (simulatedTtsFailure) Color(0xFFB91C1C) else Color(0xFF4B5563),
+                modifier = Modifier.weight(1f),
+                onClick = onToggleSimulateTtsFailure
+            )
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticButton(
+    text: String,
+    containerColor: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Button(
+        onClick = onClick,
+        modifier = modifier
+            .height(48.dp)
+            .semantics { contentDescription = text },
+        shape = RoundedCornerShape(12.dp),
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+        colors = ButtonDefaults.buttonColors(containerColor = containerColor)
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.Bold,
+            color = Color.White,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 

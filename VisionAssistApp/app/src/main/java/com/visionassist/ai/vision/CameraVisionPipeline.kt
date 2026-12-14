@@ -75,7 +75,10 @@ class CameraVisionPipeline(
 
         if (!faultHandler.refreshCameraPermission(context)) {
             starting.set(false)
-            faultHandler.onCameraPermissionResult(false)
+            val prompt = faultHandler.onCameraPermissionResult(false)
+            if (prompt != null) {
+                audioPriorityManager.announceSystemPrompt(prompt, flush = false)
+            }
             _sessionState.value = AppSessionState.FAULT
             return
         }
@@ -91,11 +94,12 @@ class CameraVisionPipeline(
 
             if (!initialized) {
                 starting.set(false)
-                faultHandler.reportYoloFault(
+                val prompt = faultHandler.reportYoloFault(
                     source = FaultSource.YOLO_MODEL,
                     message = "Failed to initialize YOLO11s NCNN native engine.",
                     recoverable = false
                 )
+                audioPriorityManager.announceSystemPrompt(prompt, flush = false)
                 _sessionState.value = AppSessionState.FAULT
                 return@launch
             }
@@ -150,10 +154,11 @@ class CameraVisionPipeline(
                     } catch (e: Exception) {
                         running.set(false)
                         starting.set(false)
-                        faultHandler.reportCameraFault(
+                        val prompt = faultHandler.reportCameraFault(
                             message = "CameraX startup failed: ${e.message ?: e::class.java.simpleName}",
                             recoverable = false
                         )
+                        audioPriorityManager.announceSystemPrompt(prompt, flush = false)
                         _sessionState.value = AppSessionState.FAULT
                         pipelineScope.launch(visionDispatcher) { detector.release() }
                     }
@@ -206,9 +211,10 @@ class CameraVisionPipeline(
 
             val rankedObstacles = obstacleAnalyzer.analyze(nativeOutput.detections)
             val topObstacle = rankedObstacles.firstOrNull()
-            if (topObstacle != null) {
-                audioPriorityManager.announceObstacle(topObstacle)
-            }
+
+            // Live Slice 2 Vision-to-Audio dispatch (includes 2-frame absence tracking & TTS/haptic dispatch)
+            // measured strictly inside totalPipelineMs (capture -> NCNN -> AudioPriorityManager -> TTS dispatch).
+            audioPriorityManager.onVisionFrameProcessed(rankedObstacles)
 
             val frameEndNanos = SystemClock.elapsedRealtimeNanos()
             val totalPipelineMs = (frameEndNanos - frameStartNanos) / 1_000_000.0

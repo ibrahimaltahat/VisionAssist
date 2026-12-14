@@ -11,6 +11,7 @@ import com.visionassist.ai.core.FaultEvent
 import com.visionassist.ai.core.FaultSeverity
 import com.visionassist.ai.core.FaultSource
 import com.visionassist.ai.core.InMemoryFaultBuffer
+import com.visionassist.ai.core.VoiceLocaleConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -87,15 +88,40 @@ object ThermalPolicy {
     }
 }
 
+fun interface FaultLogSink {
+    fun log(severity: FaultSeverity, tag: String, message: String)
+}
+
+object AndroidDebugLogSink : FaultLogSink {
+    override fun log(severity: FaultSeverity, tag: String, message: String) {
+        if (!BuildConfig.DEBUG) return
+        try {
+            when (severity) {
+                FaultSeverity.INFO -> Log.i(tag, message)
+                FaultSeverity.WARNING -> Log.w(tag, message)
+                FaultSeverity.ERROR -> Log.e(tag, message)
+            }
+        } catch (_: RuntimeException) {
+            // Safe no-op under pure JVM unit tests where android.util.Log is unmocked.
+        }
+    }
+}
+
 /**
- * Runtime permission enforcement, thermal throttling listener, and isolated fault handler
- * backed strictly by volatile in-memory logging (FR-15, NFR-03, NFR-05, TECH_SPEC Items 14 & 16).
+ * Runtime permission enforcement (Camera, Microphone), thermal throttling listener,
+ * and isolated fault handler (Vision/YOLO, Vosk/Voice, TTS/Audio) backed strictly by
+ * volatile in-memory logging (FR-15, NFR-03, NFR-05, UC-01 Exc 2a/3a, UC-08 Exc 5a).
  */
 class PermissionFaultHandler(
-    val faultBuffer: InMemoryFaultBuffer = InMemoryFaultBuffer()
+    val faultBuffer: InMemoryFaultBuffer = InMemoryFaultBuffer(),
+    val localeConfig: VoiceLocaleConfig = VoiceLocaleConfig.EN_US,
+    private val logSink: FaultLogSink = AndroidDebugLogSink
 ) {
     private val _cameraPermissionGranted = MutableStateFlow(false)
     val cameraPermissionGranted: StateFlow<Boolean> = _cameraPermissionGranted.asStateFlow()
+
+    private val _micPermissionGranted = MutableStateFlow(false)
+    val micPermissionGranted: StateFlow<Boolean> = _micPermissionGranted.asStateFlow()
 
     private val _thermalState = MutableStateFlow(ThermalPolicy.fromThermalStatus(ThermalPolicy.STATUS_NONE))
     val thermalState: StateFlow<ThermalThrottleState> = _thermalState.asStateFlow()
@@ -103,8 +129,17 @@ class PermissionFaultHandler(
     private val _visionHealthy = MutableStateFlow(true)
     val visionHealthy: StateFlow<Boolean> = _visionHealthy.asStateFlow()
 
+    private val _voiceHealthy = MutableStateFlow(true)
+    val voiceHealthy: StateFlow<Boolean> = _voiceHealthy.asStateFlow()
+
+    private val _ttsHealthy = MutableStateFlow(true)
+    val ttsHealthy: StateFlow<Boolean> = _ttsHealthy.asStateFlow()
+
     private val _latestFault = MutableStateFlow<FaultEvent?>(null)
     val latestFault: StateFlow<FaultEvent?> = _latestFault.asStateFlow()
+
+    private val _pendingRecoveryPrompt = MutableStateFlow<String?>(null)
+    val pendingRecoveryPrompt: StateFlow<String?> = _pendingRecoveryPrompt.asStateFlow()
 
     private var powerManager: PowerManager? = null
     private var thermalListener: PowerManager.OnThermalStatusChangedListener? = null
@@ -118,7 +153,21 @@ class PermissionFaultHandler(
         return granted
     }
 
-    fun onCameraPermissionResult(granted: Boolean) {
+    fun refreshMicPermission(context: Context): Boolean {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        _micPermissionGranted.value = granted
+        return granted
+    }
+
+    fun refreshPermissions(context: Context) {
+        refreshCameraPermission(context)
+        refreshMicPermission(context)
+    }
+
+    fun onCameraPermissionResult(granted: Boolean): String? {
         _cameraPermissionGranted.value = granted
         if (!granted) {
             recordFault(
@@ -127,7 +176,29 @@ class PermissionFaultHandler(
                 message = "Camera permission denied; obstacle detection disabled safely.",
                 recoverable = true
             )
+            _pendingRecoveryPrompt.value = localeConfig.cameraPermissionRequiredPrompt
+            return localeConfig.cameraPermissionRequiredPrompt
         }
+        return null
+    }
+
+    /**
+     * Enforces RECORD_AUDIO permission check (UC-01 Exc 2a).
+     * Returns the spoken notice when denied so VoiceController/AudioPriorityManager can announce it.
+     */
+    fun onMicPermissionResult(granted: Boolean): String? {
+        _micPermissionGranted.value = granted
+        if (!granted) {
+            recordFault(
+                source = FaultSource.PERMISSION,
+                severity = FaultSeverity.WARNING,
+                message = "Microphone permission denied; voice activation aborted safely (UC-01 Exc 2a).",
+                recoverable = true
+            )
+            _pendingRecoveryPrompt.value = localeConfig.micPermissionRequiredPrompt
+            return localeConfig.micPermissionRequiredPrompt
+        }
+        return null
     }
 
     fun startThermalMonitoring(context: Context) {
@@ -173,7 +244,7 @@ class PermissionFaultHandler(
         source: FaultSource = FaultSource.YOLO_INFERENCE,
         message: String,
         recoverable: Boolean = false
-    ) {
+    ): String {
         if (!recoverable) {
             _visionHealthy.value = false
         }
@@ -183,9 +254,11 @@ class PermissionFaultHandler(
             message = message,
             recoverable = recoverable
         )
+        _pendingRecoveryPrompt.value = localeConfig.visionFaultPrompt
+        return localeConfig.visionFaultPrompt
     }
 
-    fun reportCameraFault(message: String, recoverable: Boolean = false) {
+    fun reportCameraFault(message: String, recoverable: Boolean = false): String {
         if (!recoverable) {
             _visionHealthy.value = false
         }
@@ -195,10 +268,57 @@ class PermissionFaultHandler(
             message = message,
             recoverable = recoverable
         )
+        _pendingRecoveryPrompt.value = localeConfig.visionFaultPrompt
+        return localeConfig.visionFaultPrompt
+    }
+
+    /**
+     * Isolates Vosk / Voice initialization or runtime failure without crashing Vision or Audio
+     * and yields the UC-01 Exc 3a Retry/Exit recovery prompt.
+     */
+    fun reportVoskFault(message: String, recoverable: Boolean = false): String {
+        if (!recoverable) {
+            _voiceHealthy.value = false
+        }
+        recordFault(
+            source = FaultSource.VOICE,
+            severity = FaultSeverity.ERROR,
+            message = message,
+            recoverable = recoverable
+        )
+        val prompt = localeConfig.initFailurePrompt
+        _pendingRecoveryPrompt.value = prompt
+        return prompt
+    }
+
+    /**
+     * Isolates Android TTS initialization or utterance failure (UC-08 Exc 5a).
+     * AudioPriorityManager immediately activates haptic vibration fallback for urgent obstacles.
+     */
+    fun reportTtsFault(message: String, recoverable: Boolean = true) {
+        _ttsHealthy.value = false
+        recordFault(
+            source = FaultSource.AUDIO,
+            severity = FaultSeverity.ERROR,
+            message = message,
+            recoverable = recoverable
+        )
     }
 
     fun resetVisionHealth() {
         _visionHealthy.value = true
+    }
+
+    fun resetVoiceHealth() {
+        _voiceHealthy.value = true
+    }
+
+    fun resetTtsHealth() {
+        _ttsHealthy.value = true
+    }
+
+    fun clearRecoveryPrompt() {
+        _pendingRecoveryPrompt.value = null
     }
 
     fun recordFault(
@@ -216,14 +336,7 @@ class PermissionFaultHandler(
         )
         faultBuffer.record(event)
         _latestFault.value = event
-
-        if (BuildConfig.DEBUG) {
-            when (severity) {
-                FaultSeverity.INFO -> Log.i(TAG, "[${source.name}] $message")
-                FaultSeverity.WARNING -> Log.w(TAG, "[${source.name}] $message")
-                FaultSeverity.ERROR -> Log.e(TAG, "[${source.name}] $message")
-            }
-        }
+        logSink.log(severity, TAG, "[${source.name}] $message")
     }
 
     companion object {
