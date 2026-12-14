@@ -1,7 +1,25 @@
+import java.io.StringReader
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.kotlin.serialization)
 }
+
+val localPropertiesText = providers.fileContents(
+    rootProject.layout.projectDirectory.file("local.properties")
+).asText.orElse("").get()
+
+val mapsApiKey: String = Properties().apply {
+    if (localPropertiesText.isNotBlank()) {
+        load(StringReader(localPropertiesText))
+    }
+}.getProperty("MAPS_API_KEY", "").trim()
+
+val escapedMapsApiKey: String = mapsApiKey
+    .replace("\\", "\\\\")
+    .replace("\"", "\\\"")
 
 android {
     namespace = "com.visionassist.ai"
@@ -18,6 +36,7 @@ android {
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField("String", "MAPS_API_KEY", "\"$escapedMapsApiKey\"")
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -69,8 +88,14 @@ dependencies {
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
+    implementation(libs.androidx.lifecycle.service)
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.kotlinx.serialization.json)
+    implementation(libs.retrofit)
+    implementation(libs.retrofit.converter.kotlinx.serialization)
+    implementation(libs.okhttp)
+    implementation(libs.play.services.location)
     implementation(libs.androidx.camera.core)
     implementation(libs.androidx.camera.camera2)
     implementation(libs.androidx.camera.lifecycle)

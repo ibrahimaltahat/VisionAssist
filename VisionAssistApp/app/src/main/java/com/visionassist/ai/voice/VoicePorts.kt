@@ -6,6 +6,7 @@ import java.util.Locale
 enum class VoskGrammarMode {
     PASSIVE_WAKE_WORD,
     ACTIVE_SESSION_COMMANDS,
+    OUTAGE_RECOVERY,
     FAULT_RECOVERY
 }
 
@@ -63,5 +64,8 @@ interface SttPort {
 interface SessionLifecycleCallbacks {
     fun onStartActiveSession(destination: DestinationCandidate)
     fun onStopActiveSession()
+    fun onRetryNavigationRequested(): Boolean = false
+    fun onStopNavigationDuringOutage(): Boolean = false
+    fun onRepeatCueRequested(): Boolean = false
     fun onExitRequested() = Unit
 }

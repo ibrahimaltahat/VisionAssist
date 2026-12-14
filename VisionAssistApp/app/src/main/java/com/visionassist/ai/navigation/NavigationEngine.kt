@@ -37,6 +37,12 @@ interface NavigationEngine {
      * Used in Slice 2 to verify end-to-end voice->nav->audio priority arbitration without GPS/Maps.
      */
     fun emitSimulatedNextCue(): String?
+
+    /**
+     * Repeats the current turn-by-turn walking step cue into AudioPriorityManager (FR-02 Repeat).
+     */
+    fun repeatCurrentCue(): String? = emitSimulatedNextCue()
+
     fun stopNavigation()
 }
 

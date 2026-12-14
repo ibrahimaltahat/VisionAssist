@@ -64,12 +64,19 @@ class CameraVisionPipeline(
 
     private var cameraProvider: ProcessCameraProvider? = null
     private var imageAnalysis: ImageAnalysis? = null
+    private var boundLifecycleOwner: LifecycleOwner? = null
 
     private var lastProcessedElapsedMs: Long = 0L
     private val recentFrameTimestampsMs = ArrayDeque<Long>(FPS_WINDOW_SIZE)
 
-    fun start(lifecycleOwner: LifecycleOwner, previewView: PreviewView) {
+    val isRunning: Boolean
+        get() = running.get() || starting.get()
+
+    fun start(lifecycleOwner: LifecycleOwner, previewView: PreviewView? = null) {
         if (running.get() || !starting.compareAndSet(false, true)) {
+            if (running.get() && previewView != null) {
+                rebindPreview(lifecycleOwner, previewView)
+            }
             return
         }
 
@@ -84,6 +91,7 @@ class CameraVisionPipeline(
         }
 
         faultHandler.resetVisionHealth()
+        boundLifecycleOwner = lifecycleOwner
         lastProcessedElapsedMs = 0L
         recentFrameTimestampsMs.clear()
 
@@ -116,37 +124,7 @@ class CameraVisionPipeline(
                     try {
                         val provider = providerFuture.get()
                         cameraProvider = provider
-
-                        val resolutionSelector = ResolutionSelector.Builder()
-                            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
-                            .setResolutionStrategy(
-                                ResolutionStrategy(
-                                    TARGET_ANALYSIS_SIZE,
-                                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
-                                )
-                            )
-                            .build()
-
-                        val preview = Preview.Builder()
-                            .setResolutionSelector(resolutionSelector)
-                            .build()
-                            .also { it.surfaceProvider = previewView.surfaceProvider }
-
-                        val analysis = ImageAnalysis.Builder()
-                            .setResolutionSelector(resolutionSelector)
-                            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
-                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                            .build()
-                            .also { it.setAnalyzer(visionExecutor, ::processFrame) }
-
-                        imageAnalysis = analysis
-                        provider.unbindAll()
-                        provider.bindToLifecycle(
-                            lifecycleOwner,
-                            CameraSelector.DEFAULT_BACK_CAMERA,
-                            preview,
-                            analysis
-                        )
+                        bindUseCases(provider, lifecycleOwner, previewView)
 
                         running.set(true)
                         starting.set(false)
@@ -164,6 +142,73 @@ class CameraVisionPipeline(
                     }
                 },
                 ContextCompat.getMainExecutor(context)
+            )
+        }
+    }
+
+    /**
+     * Rebinds CameraX use cases to attach or detach a PreviewView without interrupting
+     * background ImageAnalysis running on VisionAssistForegroundService's lifecycle.
+     */
+    fun rebindPreview(lifecycleOwner: LifecycleOwner, previewView: PreviewView?) {
+        if (!running.get()) return
+        val provider = cameraProvider ?: return
+        boundLifecycleOwner = lifecycleOwner
+        try {
+            bindUseCases(provider, lifecycleOwner, previewView)
+        } catch (e: Exception) {
+            val prompt = faultHandler.reportCameraFault(
+                message = "CameraX rebind failed: ${e.message ?: e::class.java.simpleName}",
+                recoverable = false
+            )
+            audioPriorityManager.announceSystemPrompt(prompt, flush = false)
+            stop()
+            _sessionState.value = AppSessionState.FAULT
+        }
+    }
+
+    private fun bindUseCases(
+        provider: ProcessCameraProvider,
+        lifecycleOwner: LifecycleOwner,
+        previewView: PreviewView?
+    ) {
+        val resolutionSelector = ResolutionSelector.Builder()
+            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+            .setResolutionStrategy(
+                ResolutionStrategy(
+                    TARGET_ANALYSIS_SIZE,
+                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                )
+            )
+            .build()
+
+        val analysis = ImageAnalysis.Builder()
+            .setResolutionSelector(resolutionSelector)
+            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .build()
+            .also { it.setAnalyzer(visionExecutor, ::processFrame) }
+
+        imageAnalysis = analysis
+        provider.unbindAll()
+
+        if (previewView != null) {
+            val preview = Preview.Builder()
+                .setResolutionSelector(resolutionSelector)
+                .build()
+                .also { it.surfaceProvider = previewView.surfaceProvider }
+
+            provider.bindToLifecycle(
+                lifecycleOwner,
+                CameraSelector.DEFAULT_BACK_CAMERA,
+                preview,
+                analysis
+            )
+        } else {
+            provider.bindToLifecycle(
+                lifecycleOwner,
+                CameraSelector.DEFAULT_BACK_CAMERA,
+                analysis
             )
         }
     }
@@ -268,6 +313,7 @@ class CameraVisionPipeline(
             // Safe cleanup when lifecycle is already tearing down.
         }
         cameraProvider = null
+        boundLifecycleOwner = null
 
         _latestFrame.value = null
         _sessionState.value = AppSessionState.IDLE
@@ -275,6 +321,31 @@ class CameraVisionPipeline(
         // Serialize native NCNN handle release onto the single-threaded vision dispatcher
         // so it strictly runs after any in-flight frame finishes.
         pipelineScope.launch(visionDispatcher) {
+            detector.release()
+        }
+    }
+
+    /**
+     * Synchronous Join helper releasing CameraX on Main thread and awaiting native NCNN
+     * handle release on the single-threaded vision dispatcher.
+     */
+    suspend fun stopAndJoin() {
+        withContext(Dispatchers.Main.immediate) {
+            starting.set(false)
+            running.set(false)
+            imageAnalysis?.clearAnalyzer()
+            imageAnalysis = null
+            try {
+                cameraProvider?.unbindAll()
+            } catch (_: Exception) {
+                // Safe cleanup.
+            }
+            cameraProvider = null
+            boundLifecycleOwner = null
+            _latestFrame.value = null
+            _sessionState.value = AppSessionState.IDLE
+        }
+        withContext(visionDispatcher) {
             detector.release()
         }
     }

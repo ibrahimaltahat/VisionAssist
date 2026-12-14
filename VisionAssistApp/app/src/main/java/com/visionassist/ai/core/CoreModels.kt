@@ -64,7 +64,18 @@ enum class FaultSource {
     THERMAL,
     VOICE,
     NAVIGATION,
-    AUDIO
+    AUDIO,
+    GPS,
+    NETWORK,
+    MAPS_API,
+    SERVICE
+}
+
+enum class OperatingMode {
+    IDLE,
+    FULL_ASSIST,
+    AUDIO_GPS_ONLY,
+    LOCAL_VISION_ONLY
 }
 
 enum class FaultSeverity {
@@ -142,6 +153,18 @@ data class VoiceLocaleConfig(
     val destinationRejectedPrompt: String = "Destination discarded. Where would you like to go?",
     val sessionStartedPrompt: String = "Starting guidance and obstacle detection.",
     val exitingPrompt: String = "Exiting VisionAssist.",
+    val locationPermissionRequiredPrompt: String = "Location permission is required for walking navigation.",
+    val mapsApiKeyMissingPrompt: String = "Maps API key missing. Navigation unavailable.",
+    val gpsUnavailablePrompt: String = "GPS signal lost. Attempting to reconnect.",
+    val networkUnavailablePrompt: String = "Network connection lost. Attempting to reconnect.",
+    val mapsApiUnavailablePrompt: String = "Maps service unavailable. Attempting to reconnect.",
+    val serviceRecoveredPrompt: String = "Navigation connection restored.",
+    val retryOrStopNavigationPrompt: String = "Say Retry or Stop Navigation",
+    val retryingNavigationPrompt: String = "Retrying navigation connection.",
+    val noWalkingRoutePrompt: String = "No walking route found. Say another place name.",
+    val reroutingPrompt: String = "Off route. Recalculating walking path.",
+    val audioGpsOnlyModePrompt: String = "Obstacle detection unavailable. Continuing audio GPS navigation.",
+    val localVisionOnlyModePrompt: String = "Navigation stopped. Local obstacle alerts remain active.",
     val confirmKeywords: Set<String> = setOf("yes", "confirm", "correct"),
     val rejectKeywords: Set<String> = setOf("no", "wrong"),
     val stopNavigationKeywords: Set<String> = setOf("stop navigation"),
@@ -155,6 +178,9 @@ data class VoiceLocaleConfig(
 
     val activeCommandGrammar: List<String>
         get() = listOf("stop navigation", "cancel", "retry", "repeat", UNKNOWN_GRAMMAR_TOKEN)
+
+    val outageRecoveryGrammar: List<String>
+        get() = listOf("retry", "stop", "stop navigation", "cancel", UNKNOWN_GRAMMAR_TOKEN)
 
     val faultRecoveryGrammar: List<String>
         get() = listOf("retry", "exit", "cancel", UNKNOWN_GRAMMAR_TOKEN)
@@ -177,6 +203,34 @@ data class VoiceLocaleConfig(
 
     fun formatSimulatedNavigationCue(destinationName: String, steps: Int): String {
         return "Walk straight $steps steps toward $destinationName."
+    }
+
+    /**
+     * Formats a concise walking turn-by-turn cue strictly capped at <= 12 words (FR-08, NFR-02),
+     * always preserving the step count suffix inside the 12-word budget.
+     */
+    fun formatWalkingStepCue(cleanInstruction: String, remainingSteps: Int, maxWords: Int = 12): String {
+        val safeSteps = remainingSteps.coerceAtLeast(1)
+        val stepUnit = if (safeSteps == 1) "step" else "steps"
+        val cleaned = cleanInstruction
+            .trim()
+            .replace(Regex("\\s+"), " ")
+            .trimEnd('.', ',', ';', ':')
+
+        if (cleaned.isEmpty()) {
+            return "Continue straight for $safeSteps $stepUnit"
+        }
+
+        val words = cleaned.split(" ").filter { it.isNotEmpty() }
+        val firstLower = words.first().lowercase(activeLocale)
+        val preposition = when (firstLower) {
+            "head", "walk", "continue", "proceed", "go", "follow" -> "for"
+            else -> "in"
+        }
+        val suffixWords = listOf(preposition, safeSteps.toString(), stepUnit)
+        val maxPrefixWords = (maxWords - suffixWords.size).coerceAtLeast(1)
+        val prefix = words.take(maxPrefixWords).joinToString(" ")
+        return "$prefix $preposition $safeSteps $stepUnit"
     }
 
     companion object {

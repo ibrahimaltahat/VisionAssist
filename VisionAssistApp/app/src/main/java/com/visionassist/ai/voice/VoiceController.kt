@@ -4,6 +4,7 @@ import com.visionassist.ai.audio.AudioPriorityManager
 import com.visionassist.ai.core.AppSessionState
 import com.visionassist.ai.core.DestinationCandidate
 import com.visionassist.ai.core.VoiceLocaleConfig
+import com.visionassist.ai.fault.OutageRecoveryPhase
 import com.visionassist.ai.fault.PermissionFaultHandler
 import com.visionassist.ai.navigation.NavigationEngine
 import kotlinx.coroutines.CancellationException
@@ -43,6 +44,8 @@ interface VoiceController {
     fun handleWakeWordDetected()
     fun handleActiveSessionUtterance(utterance: String)
     fun handleFaultRecoveryUtterance(utterance: String)
+    fun onOutageDecisionPrompted() = Unit
+    fun onSessionArrived() = Unit
     fun stopSession()
     fun shutdown()
 }
@@ -516,20 +519,39 @@ class DefaultVoiceController(
         }
 
         _lastTranscript.value = intentClassifier.extractVoskText(utterance)
+        val awaitingOutageDecision =
+            faultHandler.outageState.value.phase == OutageRecoveryPhase.AWAITING_USER_DECISION
+
         when (intentClassifier.classifyActiveSessionCommand(utterance)) {
             VoiceCommand.StopNavigation,
             VoiceCommand.Cancel -> {
-                stopSession()
+                if (awaitingOutageDecision && sessionCallbacks.onStopNavigationDuringOutage()) {
+                    _activeDestination.value = null
+                    _stopRetryCount.value = 0
+                    if (faultHandler.micPermissionGranted.value && wakeWordPort.isInitialized) {
+                        startVoskMode(VoskGrammarMode.ACTIVE_SESSION_COMMANDS)
+                    }
+                } else {
+                    stopSession()
+                }
             }
 
             VoiceCommand.Repeat -> {
                 _stopRetryCount.value = 0
-                navigationEngine.emitSimulatedNextCue()
+                if (!sessionCallbacks.onRepeatCueRequested()) {
+                    navigationEngine.repeatCurrentCue()
+                }
             }
 
             VoiceCommand.Retry -> {
                 _stopRetryCount.value = 0
-                navigationEngine.emitSimulatedNextCue()
+                if (sessionCallbacks.onRetryNavigationRequested()) {
+                    if (faultHandler.micPermissionGranted.value && wakeWordPort.isInitialized) {
+                        startVoskMode(VoskGrammarMode.ACTIVE_SESSION_COMMANDS)
+                    }
+                } else {
+                    navigationEngine.emitSimulatedNextCue()
+                }
             }
 
             else -> {
@@ -577,6 +599,25 @@ class DefaultVoiceController(
 
             else -> Unit
         }
+    }
+
+    override fun onOutageDecisionPrompted() {
+        if (_sessionState.value == AppSessionState.ACTIVE_SESSION &&
+            faultHandler.micPermissionGranted.value &&
+            wakeWordPort.isInitialized
+        ) {
+            startVoskMode(VoskGrammarMode.OUTAGE_RECOVERY)
+        }
+    }
+
+    override fun onSessionArrived() {
+        interactionJob?.cancel()
+        interactionJob = null
+        sttPort.cancel()
+        _activeDestination.value = null
+        _pendingDestination.value = null
+        resetRetryCounters()
+        returnToStandby()
     }
 
     /**

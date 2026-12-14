@@ -202,6 +202,7 @@ class VoskWakeWordEngine(
     internal fun grammarWordsFor(mode: VoskGrammarMode): List<String> = when (mode) {
         VoskGrammarMode.PASSIVE_WAKE_WORD -> localeConfig.passiveWakeWordGrammar
         VoskGrammarMode.ACTIVE_SESSION_COMMANDS -> localeConfig.activeCommandGrammar
+        VoskGrammarMode.OUTAGE_RECOVERY -> localeConfig.outageRecoveryGrammar
         VoskGrammarMode.FAULT_RECOVERY -> localeConfig.faultRecoveryGrammar
     }
 
