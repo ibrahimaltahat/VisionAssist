@@ -171,8 +171,17 @@ data class VoiceLocaleConfig(
     val cancelKeywords: Set<String> = setOf("cancel", "stop", "stop navigation"),
     val retryKeywords: Set<String> = setOf("retry", "try again"),
     val repeatKeywords: Set<String> = setOf("repeat"),
-    val exitKeywords: Set<String> = setOf("exit", "quit")
+    val exitKeywords: Set<String> = setOf("exit", "quit"),
+    val zoneLeftLabel: String = "left",
+    val zoneCenterLabel: String = "center",
+    val zoneRightLabel: String = "right",
+    val obstacleLabels: Map<String, String> = emptyMap(),
+    val defaultContinueStraightInstruction: String = "Continue straight",
+    val destinationAnnouncementPrefix: String = "Destination"
 ) {
+    val isArabic: Boolean
+        get() = activeLocale.language.equals("ar", ignoreCase = true)
+
     val passiveWakeWordGrammar: List<String>
         get() = listOf(wakePhrase, UNKNOWN_GRAMMAR_TOKEN)
 
@@ -185,23 +194,53 @@ data class VoiceLocaleConfig(
     val faultRecoveryGrammar: List<String>
         get() = listOf("retry", "exit", "cancel", UNKNOWN_GRAMMAR_TOKEN)
 
+    fun localizedObstacleLabel(rawLabel: String): String {
+        return obstacleLabels[rawLabel.lowercase(Locale.US)]
+            ?: rawLabel.replaceFirstChar { ch ->
+                if (ch.isLowerCase()) ch.titlecase(activeLocale) else ch.toString()
+            }
+    }
+
+    fun localizedZoneLabel(zone: SpatialZone): String = when (zone) {
+        SpatialZone.LEFT -> zoneLeftLabel
+        SpatialZone.CENTER -> zoneCenterLabel
+        SpatialZone.RIGHT -> zoneRightLabel
+    }
+
     fun formatObstacleWarning(obstacle: DetectedObstacle): String {
-        val zoneWord = when (obstacle.spatialZone) {
-            SpatialZone.LEFT -> "left"
-            SpatialZone.CENTER -> "center"
-            SpatialZone.RIGHT -> "right"
+        val localizedLabel = localizedObstacleLabel(obstacle.label)
+        val zoneWord = localizedZoneLabel(obstacle.spatialZone)
+        if (isArabic) {
+            return when (obstacle.spatialZone) {
+                SpatialZone.CENTER -> "$localizedLabel $zoneWord"
+                SpatialZone.LEFT, SpatialZone.RIGHT -> "$localizedLabel على $zoneWord"
+            }
         }
-        val capitalizedLabel = obstacle.label.replaceFirstChar { ch ->
-            if (ch.isLowerCase()) ch.titlecase(activeLocale) else ch.toString()
-        }
-        return "$capitalizedLabel ahead $zoneWord"
+        return "$localizedLabel ahead $zoneWord"
     }
 
     fun formatDestinationAnnouncement(destinationName: String): String {
-        return "Destination $destinationName."
+        return "$destinationAnnouncementPrefix $destinationName."
     }
 
     fun formatSimulatedNavigationCue(destinationName: String, steps: Int): String {
+        if (isArabic) {
+            val safeSteps = steps.coerceAtLeast(1)
+            val stepsPhrase = formatArabicSteps(safeSteps)
+            val prefixWords = "سر للأمام $stepsPhrase نحو".split(" ").filter { it.isNotEmpty() }
+            val maxDestWords = (12 - prefixWords.size).coerceAtLeast(1)
+            val trimmedDest = destinationName
+                .trim()
+                .split(Regex("\\s+"))
+                .filter { it.isNotEmpty() }
+                .take(maxDestWords)
+                .joinToString(" ")
+            return if (trimmedDest.isEmpty()) {
+                "سر للأمام $stepsPhrase."
+            } else {
+                "سر للأمام $stepsPhrase نحو $trimmedDest."
+            }
+        }
         return "Walk straight $steps steps toward $destinationName."
     }
 
@@ -211,6 +250,22 @@ data class VoiceLocaleConfig(
      */
     fun formatWalkingStepCue(cleanInstruction: String, remainingSteps: Int, maxWords: Int = 12): String {
         val safeSteps = remainingSteps.coerceAtLeast(1)
+        if (isArabic) {
+            val cleanedArabic = cleanInstruction
+                .trim()
+                .replace(Regex("\\s+"), " ")
+                .trimEnd('.', ',', ';', ':', '،', '؛')
+            val stepsPhrase = formatArabicSteps(safeSteps)
+            if (cleanedArabic.isEmpty()) {
+                return "تابع السير للأمام لمسافة $stepsPhrase"
+            }
+            val words = cleanedArabic.split(" ").filter { it.isNotEmpty() }
+            val suffixWords = listOf("لمسافة") + stepsPhrase.split(" ").filter { it.isNotEmpty() }
+            val maxPrefixWords = (maxWords - suffixWords.size).coerceAtLeast(1)
+            val prefix = words.take(maxPrefixWords).joinToString(" ")
+            return "$prefix لمسافة $stepsPhrase"
+        }
+
         val stepUnit = if (safeSteps == 1) "step" else "steps"
         val cleaned = cleanInstruction
             .trim()
@@ -233,8 +288,122 @@ data class VoiceLocaleConfig(
         return "$prefix $preposition $safeSteps $stepUnit"
     }
 
+    private fun formatArabicSteps(safeSteps: Int): String = when {
+        safeSteps == 1 -> "خطوة واحدة"
+        safeSteps == 2 -> "خطوتين"
+        safeSteps in 3..10 -> "$safeSteps خطوات"
+        else -> "$safeSteps خطوة"
+    }
+
     companion object {
         const val UNKNOWN_GRAMMAR_TOKEN: String = "[unk]"
+        private val DEFAULT_ARABIC_LOCALE: Locale = Locale.forLanguageTag("ar-JO")
+
         val EN_US: VoiceLocaleConfig = VoiceLocaleConfig()
+
+        val AR: VoiceLocaleConfig = VoiceLocaleConfig(
+            activeLocale = DEFAULT_ARABIC_LOCALE,
+            languageTag = "ar",
+            wakePhrase = "hey vision",
+            readyPrompt = "فيجن أسيست جاهز.",
+            safetyDisclaimer = "التنبيهات للمساعدة فقط، ابقَ حذراً أثناء المشي.",
+            destinationPrompt = "إلى أين تريد الذهاب؟",
+            confirmationPrompt = "هل هذه الوجهة صحيحة؟ قل نعم أو لا.",
+            navigationStoppedPrompt = "تم إيقاف الملاحة.",
+            noActiveSessionPrompt = "لا توجد جلسة ملاحة نشطة.",
+            arrivedPrompt = "لقد وصلت إلى وجهتك.",
+            micPermissionRequiredPrompt = "إذن الميكروفون مطلوب لتفعيل التحكم الصوتي.",
+            cameraPermissionRequiredPrompt = "إذن الكاميرا مطلوب لتنبيهات العوائق.",
+            visionFaultPrompt = "كشف العوائق غير متاح.",
+            initFailurePrompt = "فشل التهيئة. قل إعادة أو خروج.",
+            voskFaultPrompt = "محرك الصوت غير متاح. قل إعادة أو خروج.",
+            repeatDestinationPrompt = "لم أفهم ذلك. يرجى تكرار وجهتك.",
+            destinationNotFoundPrompt = "لم يتم العثور على الوجهة. قل اسم مكان آخر.",
+            destinationAbortedPrompt = "تعذر التعرف على الوجهة. العودة إلى وضع الاستعداد.",
+            repeatConfirmationPrompt = "يرجى قول نعم أو لا أو إلغاء.",
+            confirmationAbortedPrompt = "تم إلغاء تأكيد الوجهة. العودة إلى وضع الاستعداد.",
+            repeatStopCommandPrompt = "الأمر غير واضح. قل أوقف الملاحة أو إلغاء.",
+            stopCommandAbortedPrompt = "متابعة الجلسة النشطة.",
+            cancelledPrompt = "تم إلغاء الطلب.",
+            destinationRejectedPrompt = "تم تجاهل الوجهة. إلى أين تريد الذهاب؟",
+            sessionStartedPrompt = "بدء التوجيه وكشف العوائق.",
+            exitingPrompt = "جارٍ الخروج من فيجن أسيست.",
+            locationPermissionRequiredPrompt = "إذن الموقع مطلوب لملاحة المشي.",
+            mapsApiKeyMissingPrompt = "مفتاح الخرائط مفقود. الملاحة غير متاحة.",
+            gpsUnavailablePrompt = "انقطعت إشارة الموقع. جارٍ إعادة الاتصال.",
+            networkUnavailablePrompt = "انقطع اتصال الشبكة. جارٍ إعادة الاتصال.",
+            mapsApiUnavailablePrompt = "خدمة الخرائط غير متاحة. جارٍ إعادة الاتصال.",
+            serviceRecoveredPrompt = "تمت استعادة اتصال الملاحة.",
+            retryOrStopNavigationPrompt = "قل إعادة أو أوقف الملاحة.",
+            retryingNavigationPrompt = "جارٍ إعادة محاولة الاتصال بالملاحة.",
+            noWalkingRoutePrompt = "لا يوجد مسار مشي. قل اسم مكان آخر.",
+            reroutingPrompt = "خارج المسار. جارٍ إعادة حساب مسار المشي.",
+            audioGpsOnlyModePrompt = "كشف العوائق غير متاح. متابعة التوجيه الصوتي فقط.",
+            localVisionOnlyModePrompt = "تم إيقاف الملاحة. تنبيهات العوائق المحلية ما زالت نشطة.",
+            confirmKeywords = setOf(
+                "نعم", "ايوه", "صح", "صحيح", "تأكيد", "موافق", "تمام", "اكيد",
+                "yes", "confirm", "correct"
+            ),
+            rejectKeywords = setOf(
+                "لا", "خطأ", "غلط", "تغيير", "غير",
+                "no", "wrong"
+            ),
+            stopNavigationKeywords = setOf(
+                "أوقف الملاحة", "ايقاف الملاحة", "وقف الملاحة", "انهي الملاحة",
+                "stop navigation"
+            ),
+            cancelKeywords = setOf(
+                "إلغاء", "الغي", "توقف", "وقف",
+                "cancel", "stop", "stop navigation"
+            ),
+            retryKeywords = setOf(
+                "إعادة", "حاول مجددا", "اعد المحاولة", "كرر المحاولة",
+                "retry", "try again"
+            ),
+            repeatKeywords = setOf(
+                "أعد", "كرر", "عيد", "أعد التوجيه",
+                "repeat"
+            ),
+            exitKeywords = setOf(
+                "خروج", "اغلق", "اخرج",
+                "exit", "quit"
+            ),
+            zoneLeftLabel = "اليسار",
+            zoneCenterLabel = "أمامك",
+            zoneRightLabel = "اليمين",
+            obstacleLabels = mapOf(
+                "person" to "شخص",
+                "bicycle" to "دراجة",
+                "car" to "سيارة",
+                "motorcycle" to "دراجة نارية",
+                "bus" to "حافلة",
+                "truck" to "شاحنة",
+                "traffic light" to "إشارة مرور",
+                "fire hydrant" to "صنبور إطفاء",
+                "stop sign" to "إشارة قف",
+                "bench" to "مقعد",
+                "dog" to "كلب",
+                "chair" to "كرسي",
+                "potted plant" to "نبات"
+            ),
+            defaultContinueStraightInstruction = "تابع السير للأمام",
+            destinationAnnouncementPrefix = "الوجهة"
+        )
+
+        fun forLocale(locale: Locale = Locale.getDefault()): VoiceLocaleConfig {
+            if (!locale.language.equals("ar", ignoreCase = true)) {
+                return EN_US
+            }
+            val resolvedLocale = if (locale.country.isNotBlank()) {
+                locale
+            } else {
+                DEFAULT_ARABIC_LOCALE
+            }
+            return if (resolvedLocale == AR.activeLocale) {
+                AR
+            } else {
+                AR.copy(activeLocale = resolvedLocale)
+            }
+        }
     }
 }

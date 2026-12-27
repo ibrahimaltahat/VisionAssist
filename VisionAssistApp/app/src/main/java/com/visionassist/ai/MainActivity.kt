@@ -8,11 +8,13 @@ import android.content.ServiceConnection
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.StringRes
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -64,9 +66,11 @@ import com.visionassist.ai.core.AppSessionState
 import com.visionassist.ai.core.DestinationCandidate
 import com.visionassist.ai.core.FaultEvent
 import com.visionassist.ai.core.OperatingMode
+import com.visionassist.ai.core.ProximityLevel
 import com.visionassist.ai.core.VisionFrameResult
 import com.visionassist.ai.core.VoiceLocaleConfig
 import com.visionassist.ai.fault.AndroidNetworkMonitor
+import com.visionassist.ai.fault.NavigationFaultType
 import com.visionassist.ai.fault.NavigationOutageState
 import com.visionassist.ai.fault.OutageRecoveryPhase
 import com.visionassist.ai.fault.PermissionFaultHandler
@@ -91,9 +95,41 @@ import com.visionassist.ai.voice.VoskWakeWordEngine
 import kotlinx.coroutines.launch
 import java.util.Locale
 
+internal class VolumeUpDoublePressDetector(
+    private val windowMs: Long = DEFAULT_DOUBLE_PRESS_WINDOW_MS
+) {
+    private var lastPressElapsedMs: Long = NO_PREVIOUS_PRESS
+
+    fun onVolumeUpDown(eventTimeMs: Long, repeatCount: Int = 0): Boolean {
+        if (repeatCount != 0) {
+            return false
+        }
+        val previous = lastPressElapsedMs
+        if (previous != NO_PREVIOUS_PRESS &&
+            eventTimeMs >= previous &&
+            (eventTimeMs - previous) <= windowMs
+        ) {
+            lastPressElapsedMs = NO_PREVIOUS_PRESS
+            return true
+        }
+        lastPressElapsedMs = eventTimeMs
+        return false
+    }
+
+    fun reset() {
+        lastPressElapsedMs = NO_PREVIOUS_PRESS
+    }
+
+    companion object {
+        const val DEFAULT_DOUBLE_PRESS_WINDOW_MS: Long = 450L
+        private const val NO_PREVIOUS_PRESS: Long = Long.MIN_VALUE
+    }
+}
+
 class MainActivity : ComponentActivity() {
 
-    private val localeConfig = VoiceLocaleConfig.EN_US
+    private val localeConfig by lazy { VoiceLocaleConfig.forLocale(Locale.getDefault()) }
+    private val volumeUpDoublePressDetector = VolumeUpDoublePressDetector()
     private val faultHandler by lazy { PermissionFaultHandler(localeConfig = localeConfig) }
 
     private val networkMonitor by lazy {
@@ -216,7 +252,7 @@ class MainActivity : ComponentActivity() {
             onOutageDecisionPrompted = {
                 runOnUiThread {
                     voiceController.onOutageDecisionPrompted()
-                    foregroundService?.updateNotification("Outage: Say Retry or Stop Navigation")
+                    foregroundService?.updateNotification(getString(R.string.notif_outage_decision))
                 }
             }
         )
@@ -226,7 +262,7 @@ class MainActivity : ComponentActivity() {
         override fun onStartActiveSession(destination: DestinationCandidate) {
             runOnUiThread {
                 faultHandler.refreshPermissions(this@MainActivity)
-                promoteForegroundService("Guiding to ${destination.resolvedName}")
+                promoteForegroundService(getString(R.string.notif_guiding_to, destination.resolvedName))
                 lifecycleScope.launch {
                     sessionOrchestrator.startSession(destination)
                 }
@@ -266,7 +302,7 @@ class MainActivity : ComponentActivity() {
             lifecycleScope.launch {
                 sessionOrchestrator.stopNavigationKeepVision()
                 if (keepVision) {
-                    promoteForegroundService("Local Vision-Only obstacle alerts active")
+                    promoteForegroundService(getString(R.string.notif_local_vision_only))
                 } else {
                     stopForegroundSessionService()
                 }
@@ -359,6 +395,18 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP &&
+            event.action == KeyEvent.ACTION_DOWN &&
+            event.repeatCount == 0 &&
+            volumeUpDoublePressDetector.onVolumeUpDown(event.eventTime, event.repeatCount)
+        ) {
+            voiceController.triggerManualVoiceCommand()
+            return true
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onStart() {
@@ -474,11 +522,11 @@ class MainActivity : ComponentActivity() {
 
     private fun buildForegroundNotificationText(): String {
         val dest = navigationEngine.activeDestination.value?.resolvedName
-        val mode = formatOperatingModeLabel(faultHandler.operatingMode.value)
+        val mode = getString(operatingModeLabelRes(faultHandler.operatingMode.value))
         return if (dest != null) {
-            "$mode • Guiding to $dest"
+            getString(R.string.notif_mode_guiding, mode, dest)
         } else {
-            "$mode • VisionAssist active"
+            getString(R.string.notif_mode_active, mode)
         }
     }
 }
@@ -671,6 +719,7 @@ private fun VisionAssistMainScreen(
                 TopStatusHudCard(
                     sessionState = displaySessionState,
                     operatingMode = operatingMode,
+                    localeConfig = voiceController.localeConfig,
                     latestFrame = latestFrame,
                     lastSpokenText = lastSpokenText,
                     isHighPriorityActive = isHighPriorityActive,
@@ -752,21 +801,38 @@ private fun resolveDisplaySessionState(
     else -> AppSessionState.IDLE
 }
 
-private fun formatSessionStateLabel(state: AppSessionState): String = when (state) {
-    AppSessionState.IDLE -> "Idle"
-    AppSessionState.LISTENING_WAKE_WORD, AppSessionState.LISTENING -> "Listening"
-    AppSessionState.CAPTURING_DESTINATION -> "Destination"
-    AppSessionState.CONFIRMING -> "Confirming"
-    AppSessionState.ACTIVE_SESSION, AppSessionState.NAVIGATING -> "Active"
-    AppSessionState.VISION_ACTIVE -> "Vision"
-    AppSessionState.FAULT -> "Fault"
+@StringRes
+private fun sessionStateLabelRes(state: AppSessionState): Int = when (state) {
+    AppSessionState.IDLE -> R.string.state_idle
+    AppSessionState.LISTENING_WAKE_WORD, AppSessionState.LISTENING -> R.string.state_listening
+    AppSessionState.CAPTURING_DESTINATION -> R.string.state_destination
+    AppSessionState.CONFIRMING -> R.string.state_confirming
+    AppSessionState.ACTIVE_SESSION, AppSessionState.NAVIGATING -> R.string.state_active
+    AppSessionState.VISION_ACTIVE -> R.string.state_vision
+    AppSessionState.FAULT -> R.string.state_fault
 }
 
-private fun formatOperatingModeLabel(mode: OperatingMode): String = when (mode) {
-    OperatingMode.IDLE -> "Idle"
-    OperatingMode.FULL_ASSIST -> "Full Assist"
-    OperatingMode.AUDIO_GPS_ONLY -> "Audio GPS-Only"
-    OperatingMode.LOCAL_VISION_ONLY -> "Local Vision-Only"
+@StringRes
+private fun operatingModeLabelRes(mode: OperatingMode): Int = when (mode) {
+    OperatingMode.IDLE -> R.string.mode_idle
+    OperatingMode.FULL_ASSIST -> R.string.mode_full_assist
+    OperatingMode.AUDIO_GPS_ONLY -> R.string.mode_audio_gps_only
+    OperatingMode.LOCAL_VISION_ONLY -> R.string.mode_local_vision_only
+}
+
+@StringRes
+private fun proximityLabelRes(level: ProximityLevel): Int = when (level) {
+    ProximityLevel.IMMEDIATE -> R.string.proximity_immediate
+    ProximityLevel.NEAR -> R.string.proximity_near
+    ProximityLevel.FAR -> R.string.proximity_far
+}
+
+@StringRes
+private fun navigationFaultTypeLabelRes(faultType: NavigationFaultType?): Int = when (faultType) {
+    NavigationFaultType.GPS -> R.string.fault_type_gps
+    NavigationFaultType.NETWORK -> R.string.fault_type_network
+    NavigationFaultType.MAPS_API -> R.string.fault_type_maps_api
+    null -> R.string.fault_type_service
 }
 
 @Composable
@@ -794,6 +860,7 @@ private fun SpatialZoneOverlay(modifier: Modifier = Modifier) {
 private fun TopStatusHudCard(
     sessionState: AppSessionState,
     operatingMode: OperatingMode,
+    localeConfig: VoiceLocaleConfig,
     latestFrame: VisionFrameResult?,
     lastSpokenText: String,
     isHighPriorityActive: Boolean,
@@ -807,20 +874,33 @@ private fun TopStatusHudCard(
     val top = latestFrame?.topObstacle
     val obstacleSummary = if (top != null) {
         val confPct = (top.confidence * 100f).toInt()
-        "${top.label.uppercase(Locale.US)} • ${top.spatialZone.name} • ${top.proximityLevel.name} ($confPct%)"
+        if (localeConfig.isArabic) {
+            val localizedLabel = localeConfig.localizedObstacleLabel(top.label)
+            val localizedZone = localeConfig.localizedZoneLabel(top.spatialZone)
+            val localizedProximity = stringResource(proximityLabelRes(top.proximityLevel))
+            "$localizedLabel • $localizedZone • $localizedProximity ($confPct%)"
+        } else {
+            "${top.label.uppercase(Locale.US)} • ${top.spatialZone.name} • ${top.proximityLevel.name} ($confPct%)"
+        }
     } else {
         stringResource(R.string.status_no_hazards)
     }
-    val stateLabel = formatSessionStateLabel(sessionState)
-    val modeLabel = formatOperatingModeLabel(operatingMode)
+    val stateLabel = stringResource(sessionStateLabelRes(sessionState))
+    val modeLabel = stringResource(operatingModeLabelRes(operatingMode))
     val ttsDisplay = lastSpokenText.ifBlank { stringResource(R.string.status_tts_idle) }
+    val topHudDescription = stringResource(
+        R.string.cd_top_status_hud,
+        modeLabel,
+        stateLabel,
+        obstacleSummary,
+        ttsDisplay
+    )
 
     Card(
         modifier = Modifier
             .fillMaxWidth()
             .semantics {
-                contentDescription =
-                    "Mode $modeLabel. Session $stateLabel. Top obstacle: $obstacleSummary. Last speech: $ttsDisplay"
+                contentDescription = topHudDescription
             },
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = Color(0xE6111827))
@@ -867,7 +947,11 @@ private fun TopStatusHudCard(
             Spacer(modifier = Modifier.height(4.dp))
 
             Text(
-                text = if (isHighPriorityActive) "TTS [HIGH]: $ttsDisplay" else "TTS: $ttsDisplay",
+                text = if (isHighPriorityActive) {
+                    stringResource(R.string.hud_tts_high, ttsDisplay)
+                } else {
+                    stringResource(R.string.hud_tts_normal, ttsDisplay)
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = if (isHighPriorityActive) Color(0xFFFCA5A5) else Color(0xFFE5E7EB),
                 maxLines = 2,
@@ -899,11 +983,12 @@ private fun ModeBadge(mode: OperatingMode, label: String) {
         OperatingMode.LOCAL_VISION_ONLY -> Color(0xFF1E40AF)
         OperatingMode.IDLE -> Color(0xFF374151)
     }
+    val activeModeDescription = stringResource(R.string.cd_active_mode, label)
     Box(
         modifier = Modifier
             .background(color = bgColor, shape = RoundedCornerShape(8.dp))
             .padding(horizontal = 8.dp, vertical = 2.dp)
-            .semantics { contentDescription = "Active mode $label" }
+            .semantics { contentDescription = activeModeDescription }
     ) {
         Text(
             text = label,
@@ -926,20 +1011,28 @@ private fun NavigationHudCard(
 ) {
     val destinationText = activeDestination?.resolvedName ?: stringResource(R.string.status_nav_standby)
     val accuracyText = gpsAccuracyMeters?.let {
-        String.format(Locale.US, "GPS ±%.1f m", it)
-    } ?: "GPS: --"
-    val stepsText = if (remainingSteps > 0) {
-        "$remainingSteps ${if (remainingSteps == 1) "step" else "steps"}"
-    } else {
-        "-- steps"
+        stringResource(R.string.hud_gps_accuracy, String.format(Locale.US, "%.1f", it))
+    } ?: stringResource(R.string.hud_gps_unknown)
+    val stepsText = when {
+        remainingSteps <= 0 -> stringResource(R.string.hud_steps_unknown)
+        remainingSteps == 1 -> stringResource(R.string.hud_steps_one)
+        remainingSteps == 2 -> stringResource(R.string.hud_steps_two)
+        remainingSteps in 3..10 -> stringResource(R.string.hud_steps_few, remainingSteps)
+        else -> stringResource(R.string.hud_steps_many, remainingSteps)
     }
+    val navHudDescription = stringResource(
+        R.string.cd_nav_hud,
+        destinationText,
+        currentStepInstruction,
+        stepsText,
+        accuracyText
+    )
 
     Card(
         modifier = Modifier
             .fillMaxWidth()
             .semantics {
-                contentDescription =
-                    "Navigation destination $destinationText. Next step: $currentStepInstruction. Remaining: $stepsText. $accuracyText"
+                contentDescription = navHudDescription
             },
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = Color(0xE6111827))
@@ -954,7 +1047,11 @@ private fun NavigationHudCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = if (activeDestination != null) "Dest: $destinationText" else destinationText,
+                    text = if (activeDestination != null) {
+                        stringResource(R.string.hud_dest_prefix, destinationText)
+                    } else {
+                        destinationText
+                    },
                     style = MaterialTheme.typography.labelLarge,
                     color = if (activeDestination != null) Color(0xFF86EFAC) else Color(0xFFCBD5E1),
                     fontWeight = FontWeight.Bold,
@@ -981,7 +1078,7 @@ private fun NavigationHudCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = currentStepInstruction.ifBlank { "Acquiring walking route..." },
+                        text = currentStepInstruction.ifBlank { stringResource(R.string.status_acquiring_route) },
                         style = MaterialTheme.typography.bodyMedium,
                         color = if (isOffRoute) Color(0xFFFBBF24) else Color.White,
                         fontWeight = FontWeight.SemiBold,
@@ -1001,8 +1098,14 @@ private fun NavigationHudCard(
 
             when (outageState.phase) {
                 OutageRecoveryPhase.RECONNECTING -> {
+                    val faultLabel = stringResource(navigationFaultTypeLabelRes(outageState.faultType))
                     Text(
-                        text = "Reconnecting ${outageState.faultType?.name ?: "Service"} (${outageState.retryCount}/${outageState.maxRetries})...",
+                        text = stringResource(
+                            R.string.status_reconnecting,
+                            faultLabel,
+                            outageState.retryCount,
+                            outageState.maxRetries
+                        ),
                         style = MaterialTheme.typography.labelMedium,
                         color = Color(0xFFFBBF24),
                         fontWeight = FontWeight.Bold
@@ -1011,7 +1114,7 @@ private fun NavigationHudCard(
 
                 OutageRecoveryPhase.AWAITING_USER_DECISION -> {
                     Text(
-                        text = outageState.prompt ?: "Say Retry or Stop Navigation",
+                        text = outageState.prompt ?: stringResource(R.string.status_retry_or_stop_nav),
                         style = MaterialTheme.typography.labelMedium,
                         color = Color(0xFFF87171),
                         fontWeight = FontWeight.Bold
@@ -1020,7 +1123,7 @@ private fun NavigationHudCard(
 
                 OutageRecoveryPhase.DEGRADED_VISION_ONLY -> {
                     Text(
-                        text = "Navigation stopped • Local YOLO obstacle alerts active",
+                        text = stringResource(R.string.status_degraded_vision_only),
                         style = MaterialTheme.typography.labelSmall,
                         color = Color(0xFF93C5FD),
                         fontWeight = FontWeight.SemiBold
@@ -1032,7 +1135,7 @@ private fun NavigationHudCard(
 
             if (!mapsApiKeyConfigured) {
                 Text(
-                    text = "MAPS_API_KEY not set in local.properties (offline vision still active)",
+                    text = stringResource(R.string.status_maps_key_missing),
                     style = MaterialTheme.typography.labelSmall,
                     color = Color(0xFFFBBF24),
                     maxLines = 1,
@@ -1111,7 +1214,7 @@ private fun MetricsHudCard(
             }
             if (latestFault != null) {
                 Text(
-                    text = "Fault [${latestFault.source.name}]: ${latestFault.message}",
+                    text = stringResource(R.string.hud_fault_line, latestFault.source.name, latestFault.message),
                     style = MaterialTheme.typography.bodySmall,
                     color = Color(0xFFFCA5A5),
                     maxLines = 2,

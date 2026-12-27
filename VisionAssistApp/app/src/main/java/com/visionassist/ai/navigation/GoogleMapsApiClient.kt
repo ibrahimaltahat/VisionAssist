@@ -252,7 +252,7 @@ class GoogleMapsApiClient(
                         .takeIf { it > 0.0 }
                         ?: RouteGeometry.haversineMeters(startLoc, endLoc)
                     val cleanInstruction = HtmlInstructionSanitizer.stripHtml(stepDto.htmlInstructions)
-                        .ifBlank { "Continue straight" }
+                        .ifBlank { localeConfig.defaultContinueStraightInstruction }
                     val stepPolyline = stepDto.polyline?.points
                         ?.takeIf { it.isNotBlank() }
                         ?.let { RouteGeometry.decodePolyline(it) }

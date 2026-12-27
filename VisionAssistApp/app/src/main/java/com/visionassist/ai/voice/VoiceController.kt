@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 sealed interface VoiceCommand {
     data object WakeWord : VoiceCommand
@@ -42,6 +43,7 @@ interface VoiceController {
     fun stopListening()
     fun promptDestination()
     fun handleWakeWordDetected()
+    fun triggerManualVoiceCommand() = Unit
     fun handleActiveSessionUtterance(utterance: String)
     fun handleFaultRecoveryUtterance(utterance: String)
     fun onOutageDecisionPrompted() = Unit
@@ -102,6 +104,8 @@ class DefaultVoiceController(
 
     private var lifecycleJob: Job? = null
     private var interactionJob: Job? = null
+    private var manualCommandJob: Job? = null
+    private val manualCommandInProgress = AtomicBoolean(false)
 
     private val wakeWordListener = object : WakeWordListener {
         override fun onPhraseRecognized(text: String) {
@@ -180,6 +184,8 @@ class DefaultVoiceController(
         lifecycleJob = null
         interactionJob?.cancel()
         interactionJob = null
+        manualCommandJob?.cancel()
+        manualCommandJob = null
         sttPort.cancel()
         wakeWordPort.stopListening()
         _isListening.value = false
@@ -245,6 +251,86 @@ class DefaultVoiceController(
                 audioPriorityManager.announceSystemPrompt(prompt, flush = false)
                 returnToStandby()
             }
+        }
+    }
+
+    /**
+     * Manual localized voice-command trigger (e.g., Volume Up double-press accessibility shortcut).
+     * - Idle / Wake-word standby: triggers activation flow as a tactile fallback for "Hey Vision".
+     * - Active session / Fault: stops Vosk strictly, captures one localized STT utterance, routes it,
+     *   and cleanly resumes Vosk in the appropriate grammar mode if still in an active session.
+     * - Destination / Confirmation dictation: ignored safely so active capture is not interrupted.
+     */
+    override fun triggerManualVoiceCommand() {
+        when (val state = _sessionState.value) {
+            AppSessionState.CAPTURING_DESTINATION,
+            AppSessionState.CONFIRMING -> return
+
+            AppSessionState.IDLE,
+            AppSessionState.LISTENING_WAKE_WORD -> {
+                handleWakeWordDetected()
+            }
+
+            AppSessionState.ACTIVE_SESSION,
+            AppSessionState.FAULT -> {
+                if (!faultHandler.micPermissionGranted.value) {
+                    val notice = faultHandler.onMicPermissionResult(false)
+                        ?: localeConfig.micPermissionRequiredPrompt
+                    audioPriorityManager.announceSystemPrompt(
+                        prompt = notice,
+                        flush = (state == AppSessionState.FAULT)
+                    )
+                    return
+                }
+                if (!manualCommandInProgress.compareAndSet(false, true)) {
+                    return
+                }
+                val job = scope.launch {
+                    try {
+                        stopVoskBeforeStt()
+                        val sttResult = sttPort.listenOnce(localeConfig.activeLocale)
+                        if (sttResult is SttResult.Success) {
+                            when (_sessionState.value) {
+                                AppSessionState.ACTIVE_SESSION -> {
+                                    handleActiveSessionUtterance(sttResult.transcript)
+                                }
+
+                                AppSessionState.FAULT -> {
+                                    handleFaultRecoveryUtterance(sttResult.transcript)
+                                }
+
+                                else -> Unit
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } finally {
+                        if (_sessionState.value == AppSessionState.ACTIVE_SESSION &&
+                            !wakeWordPort.isListening &&
+                            faultHandler.micPermissionGranted.value &&
+                            wakeWordPort.isInitialized
+                        ) {
+                            val resumeMode = if (
+                                faultHandler.outageState.value.phase == OutageRecoveryPhase.AWAITING_USER_DECISION
+                            ) {
+                                VoskGrammarMode.OUTAGE_RECOVERY
+                            } else {
+                                VoskGrammarMode.ACTIVE_SESSION_COMMANDS
+                            }
+                            startVoskMode(resumeMode)
+                        }
+                    }
+                }
+                manualCommandJob = job
+                job.invokeOnCompletion {
+                    if (manualCommandJob === job) {
+                        manualCommandJob = null
+                    }
+                    manualCommandInProgress.set(false)
+                }
+            }
+
+            else -> Unit
         }
     }
 
@@ -613,6 +699,8 @@ class DefaultVoiceController(
     override fun onSessionArrived() {
         interactionJob?.cancel()
         interactionJob = null
+        manualCommandJob?.cancel()
+        manualCommandJob = null
         sttPort.cancel()
         _activeDestination.value = null
         _pendingDestination.value = null
@@ -632,6 +720,8 @@ class DefaultVoiceController(
             AppSessionState.ACTIVE_SESSION -> {
                 interactionJob?.cancel()
                 interactionJob = null
+                manualCommandJob?.cancel()
+                manualCommandJob = null
                 sttPort.cancel()
                 wakeWordPort.stopListening()
                 _isListening.value = false
@@ -680,6 +770,8 @@ class DefaultVoiceController(
         lifecycleJob = null
         interactionJob?.cancel()
         interactionJob = null
+        manualCommandJob?.cancel()
+        manualCommandJob = null
         sttPort.cancel()
         sttPort.shutdown()
         wakeWordPort.stopListening()

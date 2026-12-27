@@ -62,7 +62,20 @@ class AndroidTtsEngine(
         }
 
         try {
-            val langStatus = engine.setLanguage(locale)
+            var resolvedLocale = locale
+            var langStatus = engine.setLanguage(resolvedLocale)
+            if ((langStatus == TextToSpeech.LANG_MISSING_DATA ||
+                    langStatus == TextToSpeech.LANG_NOT_SUPPORTED) &&
+                locale.country.isNotEmpty()
+            ) {
+                val fallbackLocale = Locale.forLanguageTag(locale.language)
+                langStatus = engine.setLanguage(fallbackLocale)
+                if (langStatus != TextToSpeech.LANG_MISSING_DATA &&
+                    langStatus != TextToSpeech.LANG_NOT_SUPPORTED
+                ) {
+                    resolvedLocale = fallbackLocale
+                }
+            }
             if (langStatus == TextToSpeech.LANG_MISSING_DATA ||
                 langStatus == TextToSpeech.LANG_NOT_SUPPORTED
             ) {
@@ -71,7 +84,7 @@ class AndroidTtsEngine(
                 return
             }
 
-            selectOfflineVoiceIfAvailable(engine, locale)
+            selectOfflineVoiceIfAvailable(engine, resolvedLocale)
             engine.setOnUtteranceProgressListener(
                 object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {

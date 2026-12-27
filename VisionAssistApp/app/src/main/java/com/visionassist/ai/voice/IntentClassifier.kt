@@ -31,6 +31,10 @@ class IntentClassifier(
         if (extracted.isBlank()) return ""
         return extracted
             .lowercase(localeConfig.activeLocale)
+            .replace(ARABIC_DIACRITICS_AND_TATWEEL_REGEX, "")
+            .replace(ARABIC_ALEF_VARIANTS_REGEX, "ا")
+            .replace('ة', 'ه')
+            .replace('ى', 'ي')
             .replace(PUNCTUATION_REGEX, " ")
             .replace(WHITESPACE_REGEX, " ")
             .trim()
@@ -184,6 +188,8 @@ class IntentClassifier(
     companion object {
         private val VOSK_TEXT_REGEX = Regex("\"text\"\\s*:\\s*\"([^\"]*)\"")
         private val VOSK_PARTIAL_REGEX = Regex("\"partial\"\\s*:\\s*\"([^\"]*)\"")
+        private val ARABIC_DIACRITICS_AND_TATWEEL_REGEX = Regex("[\\u064B-\\u065F\\u0670\\u0640]")
+        private val ARABIC_ALEF_VARIANTS_REGEX = Regex("[أإآ]")
         private val PUNCTUATION_REGEX = Regex("[^\\p{L}\\p{N}\\s\\[\\]]")
         private val WHITESPACE_REGEX = Regex("\\s+")
     }
