@@ -374,7 +374,42 @@ class DefaultVoiceController(
                         }
 
                         is VoiceCommand.Destination -> {
-                            val candidate = navigationEngine.resolveDestination(command.spokenText)
+                            var candidate = navigationEngine.resolveDestination(command.spokenText)
+                            if (candidate == null &&
+                                sttResult.alternatives.isNotEmpty() &&
+                                faultHandler.mapsApiKeyConfigured.value &&
+                                faultHandler.networkHealthy.value &&
+                                !faultHandler.simulatedOutageActive.value
+                            ) {
+                                val triedQueries = mutableSetOf(
+                                    command.spokenText.lowercase(localeConfig.activeLocale)
+                                )
+                                var attemptedAlternatives = 0
+                                for (rawAlternative in sttResult.alternatives) {
+                                    if (attemptedAlternatives >= 2) break
+                                    if (!faultHandler.mapsApiKeyConfigured.value ||
+                                        !faultHandler.networkHealthy.value ||
+                                        faultHandler.simulatedOutageActive.value
+                                    ) {
+                                        break
+                                    }
+                                    val trimmedAlternative = rawAlternative.trim()
+                                    if (trimmedAlternative.isEmpty()) continue
+                                    val altCommand = intentClassifier.classifyDestinationUtterance(trimmedAlternative)
+                                    if (altCommand !is VoiceCommand.Destination) continue
+                                    if (altCommand.spokenText.equals(command.spokenText, ignoreCase = true)) continue
+                                    val normalizedKey = altCommand.spokenText.lowercase(localeConfig.activeLocale)
+                                    if (!triedQueries.add(normalizedKey)) continue
+
+                                    attemptedAlternatives += 1
+                                    val altCandidate = navigationEngine.resolveDestination(altCommand.spokenText)
+                                    if (altCandidate != null) {
+                                        candidate = altCandidate
+                                        _lastTranscript.value = altCommand.spokenText
+                                        break
+                                    }
+                                }
+                            }
                             if (candidate == null) {
                                 // UC-02 Exc 5a: Destination not found / unresolved.
                                 val nextRetry = _destinationRetryCount.value + 1

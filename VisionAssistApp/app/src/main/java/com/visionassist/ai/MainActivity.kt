@@ -10,30 +10,43 @@ import android.os.Bundle
 import android.os.IBinder
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
 import androidx.camera.view.PreviewView
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.absolutePadding
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -42,18 +55,27 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -76,14 +98,19 @@ import com.visionassist.ai.fault.OutageRecoveryPhase
 import com.visionassist.ai.fault.PermissionFaultHandler
 import com.visionassist.ai.fault.ThermalThrottleState
 import com.visionassist.ai.navigation.AndroidLocationProvider
+import com.visionassist.ai.navigation.GeoPoint
 import com.visionassist.ai.navigation.GoogleMapsApiClient
 import com.visionassist.ai.navigation.GoogleMapsNavigationEngine
+import com.visionassist.ai.navigation.LocationPort
 import com.visionassist.ai.service.CameraVisionBranchRunner
 import com.visionassist.ai.service.ForegroundServiceTypeResolver
 import com.visionassist.ai.service.GoogleMapsNavigationBranchRunner
 import com.visionassist.ai.service.SessionOrchestrator
 import com.visionassist.ai.service.SessionStopReason
 import com.visionassist.ai.service.VisionAssistForegroundService
+import com.visionassist.ai.ui.CameraPipBorderState
+import com.visionassist.ai.ui.NavigationMapCanvas
+import com.visionassist.ai.ui.resolveCameraPipBorderState
 import com.visionassist.ai.ui.theme.VisionAssistAppTheme
 import com.visionassist.ai.vision.CameraVisionPipeline
 import com.visionassist.ai.vision.ObstacleAnalyzer
@@ -92,6 +119,7 @@ import com.visionassist.ai.voice.DefaultVoiceController
 import com.visionassist.ai.voice.SessionLifecycleCallbacks
 import com.visionassist.ai.voice.VoiceController
 import com.visionassist.ai.voice.VoskWakeWordEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -369,6 +397,7 @@ class MainActivity : ComponentActivity() {
                         audioPriorityManager = audioPriorityManager,
                         voiceController = voiceController,
                         navigationEngine = navigationEngine,
+                        locationProvider = locationProvider,
                         sessionOrchestrator = sessionOrchestrator,
                         onPreviewViewBound = { view ->
                             boundPreviewView = view
@@ -538,6 +567,7 @@ private fun VisionAssistMainScreen(
     audioPriorityManager: AudioPriorityManager,
     voiceController: VoiceController,
     navigationEngine: GoogleMapsNavigationEngine,
+    locationProvider: LocationPort,
     sessionOrchestrator: SessionOrchestrator,
     onPreviewViewBound: (PreviewView?) -> Unit,
     onStartStandaloneVision: (PreviewView) -> Unit,
@@ -545,6 +575,7 @@ private fun VisionAssistMainScreen(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val density = LocalDensity.current
 
     val cameraGranted by faultHandler.cameraPermissionGranted.collectAsState()
     val micGranted by faultHandler.micPermissionGranted.collectAsState()
@@ -567,6 +598,8 @@ private fun VisionAssistMainScreen(
     val voiceActiveDestination by voiceController.activeDestination.collectAsState()
 
     val navActiveDestination by navigationEngine.activeDestination.collectAsState()
+    val activeRoute by navigationEngine.activeRoute.collectAsState()
+    val navLastLocation by navigationEngine.lastKnownLocation.collectAsState()
     val currentStepInstruction by navigationEngine.currentStepInstruction.collectAsState()
     val remainingSteps by navigationEngine.remainingSteps.collectAsState()
     val gpsAccuracyMeters by navigationEngine.gpsAccuracyMeters.collectAsState()
@@ -578,6 +611,30 @@ private fun VisionAssistMainScreen(
     val isHighPriorityActive by audioPriorityManager.isHighPriorityActive.collectAsState()
     val isTtsHealthy by audioPriorityManager.isTtsHealthy.collectAsState()
     val simulatedTtsFailure by audioPriorityManager.simulatedTtsFailure.collectAsState()
+
+    var standbyLocation by remember { mutableStateOf<GeoPoint?>(null) }
+    var isCameraExpanded by remember { mutableStateOf(false) }
+    var isDiagnosticsExpanded by remember { mutableStateOf(false) }
+    var recenterSignal by remember { mutableIntStateOf(0) }
+    var measuredBottomCardHeightDp by remember { mutableStateOf(168.dp) }
+
+    BackHandler(enabled = isCameraExpanded) {
+        isCameraExpanded = false
+    }
+
+    LaunchedEffect(locationGranted) {
+        if (locationGranted && navLastLocation == null && standbyLocation == null) {
+            standbyLocation = try {
+                locationProvider.getCurrentLocation(timeoutMs = 5_000L)?.toGeoPoint()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
+    val displayedUserLocation = navLastLocation?.toGeoPoint() ?: standbyLocation
 
     val previewView = remember(context) {
         PreviewView(context).apply {
@@ -662,94 +719,112 @@ private fun VisionAssistMainScreen(
         isSessionActive = isSessionActive
     )
 
+    val topObstacle = latestFrame?.topObstacle
+    val obstacleSummary = formatObstacleSummary(
+        latestFrame = latestFrame,
+        localeConfig = voiceController.localeConfig
+    )
+    val obstacleColor = when (topObstacle?.proximityLevel) {
+        ProximityLevel.IMMEDIATE -> Color(0xFFF87171)
+        ProximityLevel.NEAR -> Color(0xFFFDE047)
+        ProximityLevel.FAR -> Color(0xFF93C5FD)
+        null -> Color.White
+    }
+    val ttsDisplay = lastSpokenText.ifBlank { stringResource(R.string.status_tts_idle) }
+    val ttsLine = if (isHighPriorityActive) {
+        stringResource(R.string.hud_tts_high, ttsDisplay)
+    } else {
+        stringResource(R.string.hud_tts_normal, ttsDisplay)
+    }
+
+    val pipBorderState = resolveCameraPipBorderState(
+        cameraGranted = cameraGranted,
+        visionHealthy = visionHealthy,
+        isVisionActive = isVisionActive,
+        topObstacle = topObstacle
+    )
+    val pipBorderColor = when (pipBorderState) {
+        CameraPipBorderState.IMMEDIATE_HAZARD -> Color(0xFFEF4444)
+        CameraPipBorderState.NEAR_HAZARD -> Color(0xFFF59E0B)
+        CameraPipBorderState.CLEAR -> Color(0xFF22C55E)
+        CameraPipBorderState.DISABLED -> Color(0xFF6B7280)
+    }
+
+    val safeInsets = WindowInsets.safeDrawing.asPaddingValues()
+    val topMapContentPadding = (safeInsets.calculateTopPadding() + 116.dp).coerceAtMost(180.dp)
+    val bottomMapContentPadding = (safeInsets.calculateBottomPadding() + measuredBottomCardHeightDp + 16.dp)
+        .coerceIn(160.dp, 280.dp)
+
+    val expandCameraDescription = stringResource(R.string.cd_camera_pip_expand)
+    val minimizeCameraDescription = stringResource(R.string.cd_camera_minimize)
+    val pipShape = RoundedCornerShape(16.dp)
+
     Box(modifier = Modifier.fillMaxSize()) {
-        if (cameraGranted && visionHealthy) {
-            AndroidView(
-                factory = { previewView },
-                modifier = Modifier.fillMaxSize()
+        // Layer 1 (Background — Full Screen): Live Google Map with route polyline and markers.
+        NavigationMapCanvas(
+            mapsApiKeyConfigured = mapsApiKeyConfigured,
+            locationGranted = locationGranted,
+            activeRoute = activeRoute,
+            userLocation = displayedUserLocation,
+            isSessionActive = isSessionActive,
+            bottomContentPadding = bottomMapContentPadding,
+            topContentPadding = topMapContentPadding,
+            recenterSignal = recenterSignal,
+            modifier = Modifier.fillMaxSize()
+        )
+
+        // Layer 2 (Top-Left Compact Status Header — visible when camera is in PiP mode).
+        if (!isCameraExpanded) {
+            CompactTopStatusHeader(
+                sessionState = displaySessionState,
+                operatingMode = operatingMode,
+                obstacleSummary = obstacleSummary,
+                ttsDisplay = ttsDisplay,
+                micGranted = micGranted,
+                cameraGranted = cameraGranted,
+                locationHealthy = locationGranted && gpsHealthy,
+                networkHealthy = networkHealthy,
+                isTtsHealthy = isTtsHealthy,
+                yoloHealthy = visionHealthy,
+                modifier = Modifier
+                    .align(AbsoluteAlignment.TopLeft)
+                    .safeDrawingPadding()
+                    .absolutePadding(left = 12.dp, top = 12.dp, right = 140.dp)
             )
-            if (isVisionActive) {
-                SpatialZoneOverlay(modifier = Modifier.fillMaxSize())
-            } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color(0xCC0E1116)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = if (operatingMode == OperatingMode.AUDIO_GPS_ONLY) {
-                            stringResource(R.string.status_audio_gps_only)
-                        } else {
-                            stringResource(R.string.status_camera_stopped)
-                        },
-                        style = MaterialTheme.typography.titleMedium,
-                        color = Color(0xFFB8C2CC)
+
+            // Layer 3 (Bottom Compact Panel + Re-center Button — visible when camera is in PiP mode).
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .safeDrawingPadding()
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (displayedUserLocation != null || activeRoute != null) {
+                    RecenterMapButton(
+                        onClick = { recenterSignal++ },
+                        modifier = Modifier.align(Alignment.End)
                     )
                 }
-            }
-        } else {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color(0xFF0E1116))
-                    .padding(24.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = if (operatingMode == OperatingMode.AUDIO_GPS_ONLY) {
-                        stringResource(R.string.status_audio_gps_only)
-                    } else {
-                        stringResource(R.string.camera_permission_rationale)
-                    },
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = Color.White
-                )
-            }
-        }
 
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .safeDrawingPadding()
-                .padding(12.dp),
-            verticalArrangement = Arrangement.SpaceBetween
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                TopStatusHudCard(
-                    sessionState = displaySessionState,
-                    operatingMode = operatingMode,
-                    localeConfig = voiceController.localeConfig,
-                    latestFrame = latestFrame,
-                    lastSpokenText = lastSpokenText,
-                    isHighPriorityActive = isHighPriorityActive,
-                    micGranted = micGranted,
-                    cameraGranted = cameraGranted,
-                    locationGranted = locationGranted && gpsHealthy,
-                    networkHealthy = networkHealthy,
-                    isTtsHealthy = isTtsHealthy,
-                    yoloHealthy = visionHealthy
-                )
-
-                NavigationHudCard(
+                BottomNavigationAndDiagnosticsCard(
                     activeDestination = activeDestination,
                     currentStepInstruction = currentStepInstruction,
                     remainingSteps = remainingSteps,
                     gpsAccuracyMeters = gpsAccuracyMeters,
                     isOffRoute = isOffRoute,
                     outageState = outageState,
-                    mapsApiKeyConfigured = mapsApiKeyConfigured
-                )
-            }
-
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                MetricsHudCard(
+                    mapsApiKeyConfigured = mapsApiKeyConfigured,
+                    obstacleSummary = obstacleSummary,
+                    obstacleColor = obstacleColor,
+                    ttsLine = ttsLine,
+                    isHighPriorityActive = isHighPriorityActive,
+                    isDiagnosticsExpanded = isDiagnosticsExpanded,
+                    onToggleDiagnostics = { isDiagnosticsExpanded = !isDiagnosticsExpanded },
                     latestFrame = latestFrame,
                     thermalState = thermalState,
-                    latestFault = latestFault
-                )
-
-                DiagnosticControlsRow(
+                    latestFault = latestFault,
                     cameraGranted = cameraGranted,
                     micGranted = micGranted,
                     locationGranted = locationGranted,
@@ -780,8 +855,193 @@ private fun VisionAssistMainScreen(
                     },
                     onToggleSimulateTtsFailure = {
                         audioPriorityManager.setSimulatedTtsFailure(!simulatedTtsFailure)
-                    }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onSizeChanged { size ->
+                            if (!isDiagnosticsExpanded && size.height > 0) {
+                                measuredBottomCardHeightDp = with(density) { size.height.toDp() }
+                            }
+                        }
                 )
+            }
+        }
+
+        // Layer 4 (Camera PiP / Expanded View — single persistent AndroidView invariant).
+        val cameraContainerModifier = if (isCameraExpanded) {
+            Modifier
+                .fillMaxSize()
+                .background(Color(0xFF0E1116))
+        } else {
+            Modifier
+                .align(AbsoluteAlignment.TopRight)
+                .safeDrawingPadding()
+                .absolutePadding(top = 12.dp, right = 12.dp)
+                .size(width = 116.dp, height = 156.dp)
+                .clip(pipShape)
+                .background(Color(0xFF0E1116))
+                .border(width = 2.5.dp, color = pipBorderColor, shape = pipShape)
+        }
+
+        Box(modifier = cameraContainerModifier) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clickable(
+                        onClickLabel = if (isCameraExpanded) {
+                            minimizeCameraDescription
+                        } else {
+                            expandCameraDescription
+                        },
+                        onClick = { isCameraExpanded = !isCameraExpanded }
+                    )
+                    .semantics {
+                        contentDescription = if (isCameraExpanded) {
+                            minimizeCameraDescription
+                        } else {
+                            expandCameraDescription
+                        }
+                    }
+            ) {
+                if (cameraGranted && visionHealthy) {
+                    AndroidView(
+                        factory = { previewView },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    if (isVisionActive) {
+                        SpatialZoneOverlay(modifier = Modifier.fillMaxSize())
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0xCC0E1116))
+                                .padding(if (isCameraExpanded) 24.dp else 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (operatingMode == OperatingMode.AUDIO_GPS_ONLY) {
+                                    stringResource(R.string.status_audio_gps_only)
+                                } else {
+                                    stringResource(R.string.status_camera_stopped)
+                                },
+                                style = if (isCameraExpanded) {
+                                    MaterialTheme.typography.titleMedium
+                                } else {
+                                    MaterialTheme.typography.labelSmall
+                                },
+                                color = Color(0xFFB8C2CC),
+                                textAlign = TextAlign.Center,
+                                maxLines = if (isCameraExpanded) 4 else 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0xFF0E1116))
+                            .padding(if (isCameraExpanded) 24.dp else 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (operatingMode == OperatingMode.AUDIO_GPS_ONLY) {
+                                stringResource(R.string.status_audio_gps_only)
+                            } else if (isCameraExpanded) {
+                                stringResource(R.string.camera_permission_rationale)
+                            } else {
+                                stringResource(R.string.action_grant_camera)
+                            },
+                            style = if (isCameraExpanded) {
+                                MaterialTheme.typography.bodyLarge
+                            } else {
+                                MaterialTheme.typography.labelSmall
+                            },
+                            color = Color.White,
+                            textAlign = TextAlign.Center,
+                            maxLines = if (isCameraExpanded) 6 else 3,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            if (!isCameraExpanded) {
+                Row(
+                    modifier = Modifier
+                        .align(AbsoluteAlignment.TopRight)
+                        .padding(6.dp)
+                        .background(Color(0xAA0E1116), shape = RoundedCornerShape(8.dp))
+                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .background(pipBorderColor, shape = CircleShape)
+                    )
+                    Text(
+                        text = "⤢",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontSize = 11.sp,
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            } else {
+                Button(
+                    onClick = { isCameraExpanded = false },
+                    modifier = Modifier
+                        .align(AbsoluteAlignment.TopRight)
+                        .safeDrawingPadding()
+                        .absolutePadding(top = 12.dp, right = 12.dp)
+                        .heightIn(min = 40.dp)
+                        .semantics {
+                            contentDescription = minimizeCameraDescription
+                        },
+                    shape = RoundedCornerShape(20.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xE6111827))
+                ) {
+                    Text(
+                        text = stringResource(R.string.action_minimize_camera),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                Card(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .safeDrawingPadding()
+                        .padding(12.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xE6111827))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = obstacleSummary,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = obstacleColor,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = ttsLine,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (isHighPriorityActive) Color(0xFFFCA5A5) else Color(0xFFE5E7EB),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
             }
         }
     }
@@ -857,37 +1117,38 @@ private fun SpatialZoneOverlay(modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun TopStatusHudCard(
+private fun formatObstacleSummary(
+    latestFrame: VisionFrameResult?,
+    localeConfig: VoiceLocaleConfig
+): String {
+    val top = latestFrame?.topObstacle ?: return stringResource(R.string.status_no_hazards)
+    val confPct = (top.confidence * 100f).toInt()
+    return if (localeConfig.isArabic) {
+        val localizedLabel = localeConfig.localizedObstacleLabel(top.label)
+        val localizedZone = localeConfig.localizedZoneLabel(top.spatialZone)
+        val localizedProximity = stringResource(proximityLabelRes(top.proximityLevel))
+        "$localizedLabel • $localizedZone • $localizedProximity ($confPct%)"
+    } else {
+        "${top.label.uppercase(Locale.US)} • ${top.spatialZone.name} • ${top.proximityLevel.name} ($confPct%)"
+    }
+}
+
+@Composable
+private fun CompactTopStatusHeader(
     sessionState: AppSessionState,
     operatingMode: OperatingMode,
-    localeConfig: VoiceLocaleConfig,
-    latestFrame: VisionFrameResult?,
-    lastSpokenText: String,
-    isHighPriorityActive: Boolean,
+    obstacleSummary: String,
+    ttsDisplay: String,
     micGranted: Boolean,
     cameraGranted: Boolean,
-    locationGranted: Boolean,
+    locationHealthy: Boolean,
     networkHealthy: Boolean,
     isTtsHealthy: Boolean,
-    yoloHealthy: Boolean
+    yoloHealthy: Boolean,
+    modifier: Modifier = Modifier
 ) {
-    val top = latestFrame?.topObstacle
-    val obstacleSummary = if (top != null) {
-        val confPct = (top.confidence * 100f).toInt()
-        if (localeConfig.isArabic) {
-            val localizedLabel = localeConfig.localizedObstacleLabel(top.label)
-            val localizedZone = localeConfig.localizedZoneLabel(top.spatialZone)
-            val localizedProximity = stringResource(proximityLabelRes(top.proximityLevel))
-            "$localizedLabel • $localizedZone • $localizedProximity ($confPct%)"
-        } else {
-            "${top.label.uppercase(Locale.US)} • ${top.spatialZone.name} • ${top.proximityLevel.name} ($confPct%)"
-        }
-    } else {
-        stringResource(R.string.status_no_hazards)
-    }
     val stateLabel = stringResource(sessionStateLabelRes(sessionState))
     val modeLabel = stringResource(operatingModeLabelRes(operatingMode))
-    val ttsDisplay = lastSpokenText.ifBlank { stringResource(R.string.status_tts_idle) }
     val topHudDescription = stringResource(
         R.string.cd_top_status_hud,
         modeLabel,
@@ -897,15 +1158,18 @@ private fun TopStatusHudCard(
     )
 
     Card(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .semantics {
                 contentDescription = topHudDescription
             },
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(14.dp),
         colors = CardDefaults.cardColors(containerColor = Color(0xE6111827))
     ) {
-        Column(modifier = Modifier.padding(12.dp)) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -915,12 +1179,15 @@ private fun TopStatusHudCard(
                     text = stringResource(R.string.hud_title),
                     style = MaterialTheme.typography.labelLarge,
                     color = Color(0xFF93C5FD),
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
-                ModeBadge(mode = operatingMode, label = modeLabel)
+                Spacer(modifier = Modifier.width(6.dp))
                 Text(
                     text = stateLabel,
-                    style = MaterialTheme.typography.labelMedium,
+                    style = MaterialTheme.typography.labelSmall,
                     color = when (sessionState) {
                         AppSessionState.ACTIVE_SESSION,
                         AppSessionState.VISION_ACTIVE -> Color(0xFF4ADE80)
@@ -929,49 +1196,64 @@ private fun TopStatusHudCard(
                         AppSessionState.FAULT -> Color(0xFFF87171)
                         else -> Color(0xFFFACC15)
                     },
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1
                 )
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
+            ModeBadge(mode = operatingMode, label = modeLabel)
 
-            Text(
-                text = obstacleSummary,
-                style = MaterialTheme.typography.titleMedium,
-                color = if (top != null) Color(0xFFFDE047) else Color.White,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-
-            Spacer(modifier = Modifier.height(4.dp))
-
-            Text(
-                text = if (isHighPriorityActive) {
-                    stringResource(R.string.hud_tts_high, ttsDisplay)
-                } else {
-                    stringResource(R.string.hud_tts_normal, ttsDisplay)
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = if (isHighPriorityActive) Color(0xFFFCA5A5) else Color(0xFFE5E7EB),
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-
-            Spacer(modifier = Modifier.height(6.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                StatusPill(label = "MIC", healthy = micGranted)
-                StatusPill(label = "CAM", healthy = cameraGranted)
-                StatusPill(label = "GPS", healthy = locationGranted)
-                StatusPill(label = "NET", healthy = networkHealthy)
-                StatusPill(label = "TTS", healthy = isTtsHealthy)
-                StatusPill(label = "YOLO", healthy = yoloHealthy)
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    StatusPill(label = "MIC", healthy = micGranted)
+                    StatusPill(label = "CAM", healthy = cameraGranted)
+                    StatusPill(label = "GPS", healthy = locationHealthy)
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    StatusPill(label = "NET", healthy = networkHealthy)
+                    StatusPill(label = "TTS", healthy = isTtsHealthy)
+                    StatusPill(label = "YOLO", healthy = yoloHealthy)
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun RecenterMapButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val recenterDescription = stringResource(R.string.cd_recenter_map)
+    Button(
+        onClick = onClick,
+        modifier = modifier
+            .heightIn(min = 40.dp)
+            .border(
+                width = 1.dp,
+                color = Color(0x5593C5FD),
+                shape = RoundedCornerShape(20.dp)
+            )
+            .semantics {
+                contentDescription = recenterDescription
+            },
+        shape = RoundedCornerShape(20.dp),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+        colors = ButtonDefaults.buttonColors(containerColor = Color(0xEB111827))
+    ) {
+        Text(
+            text = "◎ ${stringResource(R.string.action_recenter_map)}",
+            style = MaterialTheme.typography.labelMedium,
+            color = Color(0xFF93C5FD),
+            fontWeight = FontWeight.Bold,
+            maxLines = 1
+        )
     }
 }
 
@@ -994,20 +1276,43 @@ private fun ModeBadge(mode: OperatingMode, label: String) {
             text = label,
             style = MaterialTheme.typography.labelSmall,
             color = Color.White,
-            fontWeight = FontWeight.Bold
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
 
 @Composable
-private fun NavigationHudCard(
+private fun BottomNavigationAndDiagnosticsCard(
     activeDestination: DestinationCandidate?,
     currentStepInstruction: String,
     remainingSteps: Int,
     gpsAccuracyMeters: Float?,
     isOffRoute: Boolean,
     outageState: NavigationOutageState,
-    mapsApiKeyConfigured: Boolean
+    mapsApiKeyConfigured: Boolean,
+    obstacleSummary: String,
+    obstacleColor: Color,
+    ttsLine: String,
+    isHighPriorityActive: Boolean,
+    isDiagnosticsExpanded: Boolean,
+    onToggleDiagnostics: () -> Unit,
+    latestFrame: VisionFrameResult?,
+    thermalState: ThermalThrottleState,
+    latestFault: FaultEvent?,
+    cameraGranted: Boolean,
+    micGranted: Boolean,
+    locationGranted: Boolean,
+    isVisionActive: Boolean,
+    wakeWordListening: Boolean,
+    simulatedOutage: Boolean,
+    simulatedTtsFailure: Boolean,
+    onToggleWakeWord: () -> Unit,
+    onToggleVision: () -> Unit,
+    onToggleOutageOrGrantGps: () -> Unit,
+    onToggleSimulateTtsFailure: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val destinationText = activeDestination?.resolvedName ?: stringResource(R.string.status_nav_standby)
     val accuracyText = gpsAccuracyMeters?.let {
@@ -1027,120 +1332,209 @@ private fun NavigationHudCard(
         stepsText,
         accuracyText
     )
+    val diagnosticsToggleLabel = if (isDiagnosticsExpanded) {
+        stringResource(R.string.action_hide_diagnostics)
+    } else {
+        stringResource(R.string.action_show_diagnostics)
+    }
+    val diagnosticsChevron = if (isDiagnosticsExpanded) "▴" else "▾"
 
     Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .semantics {
-                contentDescription = navHudDescription
-            },
+        modifier = modifier,
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = Color(0xE6111827))
+        colors = CardDefaults.cardColors(containerColor = Color(0xEB111827))
     ) {
         Column(
             modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics {
+                        contentDescription = navHudDescription
+                    },
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Text(
-                    text = if (activeDestination != null) {
-                        stringResource(R.string.hud_dest_prefix, destinationText)
-                    } else {
-                        destinationText
-                    },
-                    style = MaterialTheme.typography.labelLarge,
-                    color = if (activeDestination != null) Color(0xFF86EFAC) else Color(0xFFCBD5E1),
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                Text(
-                    text = accuracyText,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = when {
-                        gpsAccuracyMeters == null -> Color(0xFF9CA3AF)
-                        gpsAccuracyMeters <= 20.0f -> Color(0xFF4ADE80)
-                        else -> Color(0xFFF87171)
-                    },
-                    fontWeight = FontWeight.Bold
-                )
-            }
-
-            if (activeDestination != null || currentStepInstruction.isNotBlank()) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = currentStepInstruction.ifBlank { stringResource(R.string.status_acquiring_route) },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = if (isOffRoute) Color(0xFFFBBF24) else Color.White,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 2,
+                        text = if (activeDestination != null) {
+                            stringResource(R.string.hud_dest_prefix, destinationText)
+                        } else {
+                            destinationText
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (activeDestination != null) Color(0xFF86EFAC) else Color(0xFFCBD5E1),
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
+                    Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = stepsText,
-                        style = MaterialTheme.typography.titleSmall,
-                        color = Color(0xFF38BDF8),
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(start = 8.dp)
-                    )
-                }
-            }
-
-            when (outageState.phase) {
-                OutageRecoveryPhase.RECONNECTING -> {
-                    val faultLabel = stringResource(navigationFaultTypeLabelRes(outageState.faultType))
-                    Text(
-                        text = stringResource(
-                            R.string.status_reconnecting,
-                            faultLabel,
-                            outageState.retryCount,
-                            outageState.maxRetries
-                        ),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Color(0xFFFBBF24),
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-
-                OutageRecoveryPhase.AWAITING_USER_DECISION -> {
-                    Text(
-                        text = outageState.prompt ?: stringResource(R.string.status_retry_or_stop_nav),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Color(0xFFF87171),
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-
-                OutageRecoveryPhase.DEGRADED_VISION_ONLY -> {
-                    Text(
-                        text = stringResource(R.string.status_degraded_vision_only),
+                        text = accuracyText,
                         style = MaterialTheme.typography.labelSmall,
-                        color = Color(0xFF93C5FD),
-                        fontWeight = FontWeight.SemiBold
+                        color = when {
+                            gpsAccuracyMeters == null -> Color(0xFF9CA3AF)
+                            gpsAccuracyMeters <= 20.0f -> Color(0xFF4ADE80)
+                            else -> Color(0xFFF87171)
+                        },
+                        fontWeight = FontWeight.Bold
                     )
                 }
 
-                OutageRecoveryPhase.HEALTHY -> Unit
+                if (activeDestination != null || currentStepInstruction.isNotBlank()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = currentStepInstruction.ifBlank { stringResource(R.string.status_acquiring_route) },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (isOffRoute) Color(0xFFFBBF24) else Color.White,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = stepsText,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = Color(0xFF38BDF8),
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(start = 8.dp)
+                        )
+                    }
+                }
+
+                when (outageState.phase) {
+                    OutageRecoveryPhase.RECONNECTING -> {
+                        val faultLabel = stringResource(navigationFaultTypeLabelRes(outageState.faultType))
+                        Text(
+                            text = stringResource(
+                                R.string.status_reconnecting,
+                                faultLabel,
+                                outageState.retryCount,
+                                outageState.maxRetries
+                            ),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color(0xFFFBBF24),
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    OutageRecoveryPhase.AWAITING_USER_DECISION -> {
+                        Text(
+                            text = outageState.prompt ?: stringResource(R.string.status_retry_or_stop_nav),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color(0xFFF87171),
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    OutageRecoveryPhase.DEGRADED_VISION_ONLY -> {
+                        Text(
+                            text = stringResource(R.string.status_degraded_vision_only),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFF93C5FD),
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+
+                    OutageRecoveryPhase.HEALTHY -> Unit
+                }
+
+                if (!mapsApiKeyConfigured) {
+                    Text(
+                        text = stringResource(R.string.status_maps_key_missing),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFFFBBF24),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
 
-            if (!mapsApiKeyConfigured) {
+            HorizontalDivider(color = Color(0x26FFFFFF))
+
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = stringResource(R.string.status_maps_key_missing),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Color(0xFFFBBF24),
+                    text = obstacleSummary,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = obstacleColor,
+                    fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                Text(
+                    text = ttsLine,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (isHighPriorityActive) Color(0xFFFCA5A5) else Color(0xFFE5E7EB),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0x1FFFFFFF))
+                    .clickable(
+                        onClickLabel = diagnosticsToggleLabel,
+                        onClick = onToggleDiagnostics
+                    )
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .semantics {
+                        contentDescription = diagnosticsToggleLabel
+                    },
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = diagnosticsToggleLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color(0xFFCBD5E1),
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = diagnosticsChevron,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = Color(0xFF93C5FD),
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            AnimatedVisibility(visible = isDiagnosticsExpanded) {
+                Column(
+                    modifier = Modifier.padding(top = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    MetricsHudCard(
+                        latestFrame = latestFrame,
+                        thermalState = thermalState,
+                        latestFault = latestFault
+                    )
+
+                    DiagnosticControlsRow(
+                        cameraGranted = cameraGranted,
+                        micGranted = micGranted,
+                        locationGranted = locationGranted,
+                        isVisionActive = isVisionActive,
+                        wakeWordListening = wakeWordListening,
+                        simulatedOutage = simulatedOutage,
+                        simulatedTtsFailure = simulatedTtsFailure,
+                        onToggleWakeWord = onToggleWakeWord,
+                        onToggleVision = onToggleVision,
+                        onToggleOutageOrGrantGps = onToggleOutageOrGrantGps,
+                        onToggleSimulateTtsFailure = onToggleSimulateTtsFailure
+                    )
+                }
             }
         }
     }
@@ -1151,8 +1545,10 @@ private fun StatusPill(label: String, healthy: Boolean) {
     Text(
         text = if (healthy) "$label:OK" else "$label:ERR",
         style = MaterialTheme.typography.labelSmall,
+        fontSize = 10.sp,
         fontWeight = FontWeight.Bold,
-        color = if (healthy) Color(0xFF4ADE80) else Color(0xFFF87171)
+        color = if (healthy) Color(0xFF4ADE80) else Color(0xFFF87171),
+        maxLines = 1
     )
 }
 

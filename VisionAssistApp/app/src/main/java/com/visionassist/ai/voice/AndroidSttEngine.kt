@@ -115,9 +115,17 @@ class AndroidSttEngine(
                         val matches = results
                             ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             .orEmpty()
-                        val best = matches.firstOrNull { it.isNotBlank() }?.trim()
-                        if (best != null) {
-                            finish(SttResult.Success(best))
+                        val cleaned = matches
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                            .distinct()
+                        if (cleaned.isNotEmpty()) {
+                            finish(
+                                SttResult.Success(
+                                    transcript = cleaned.first(),
+                                    alternatives = cleaned.drop(1)
+                                )
+                            )
                         } else {
                             finish(SttResult.NoMatchOrTimeout)
                         }
@@ -145,7 +153,7 @@ class AndroidSttEngine(
                 )
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, languageTag)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
             }
 

@@ -34,7 +34,10 @@ interface WakeWordPort {
 }
 
 sealed interface SttResult {
-    data class Success(val transcript: String) : SttResult
+    data class Success(
+        val transcript: String,
+        val alternatives: List<String> = emptyList()
+    ) : SttResult
     data object NoMatchOrTimeout : SttResult
     data class Error(val errorCode: Int, val message: String) : SttResult
 }

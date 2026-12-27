@@ -60,4 +60,14 @@
     <string name="notif_local_vision_only">Local Vision-Only obstacle alerts active</string>
     <string name="notif_mode_guiding">%1$s • Guiding to %2$s</string>
     <string name="notif_mode_active">%1$s • VisionAssist active</string>
+    <string name="map_marker_start">Start</string>
+    <string name="map_marker_destination">Destination</string>
+    <string name="action_show_diagnostics">Show Diagnostics</string>
+    <string name="action_hide_diagnostics">Hide Diagnostics</string>
+    <string name="action_minimize_camera">Minimize</string>
+    <string name="action_recenter_map">Re-center</string>
+    <string name="cd_camera_pip_expand">Live camera preview. Tap to expand full screen</string>
+    <string name="cd_camera_minimize">Minimize live camera preview back to corner</string>
+    <string name="cd_recenter_map">Re-center map on current location or route</string>
+    <string name="status_map_key_unavailable">Map unavailable — MAPS_API_KEY not configured</string>
 </resources>

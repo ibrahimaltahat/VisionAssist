@@ -90,7 +90,9 @@ class GoogleMapsNavigationEngine(
             return null
         }
 
-        return when (val result = mapsApiPort.geocodeDestination(cleaned)) {
+        val userLocation = acquireFastGeocodeBiasLocation()
+
+        return when (val result = mapsApiPort.geocodeDestination(cleaned, userLocation)) {
             is MapsApiResult.Success -> result.data
             MapsApiResult.ZeroResults -> null
             is MapsApiResult.ApiKeyMissing -> {
@@ -121,6 +123,30 @@ class GoogleMapsNavigationEngine(
                 null
             }
         }
+    }
+
+    private suspend fun acquireFastGeocodeBiasLocation(): GeoPoint? {
+        if (!faultHandler.locationPermissionGranted.value || faultHandler.simulatedOutageActive.value) {
+            return null
+        }
+        _lastKnownLocation.value?.let { cached ->
+            if (cached.latitude.isFinite() && cached.longitude.isFinite()) {
+                return cached.toGeoPoint()
+            }
+        }
+        val freshFix = try {
+            locationPort.getCurrentLocation(timeoutMs = FAST_GEOCODE_BIAS_TIMEOUT_MS)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        if (freshFix != null && freshFix.latitude.isFinite() && freshFix.longitude.isFinite()) {
+            _lastKnownLocation.value = freshFix
+            _gpsAccuracyMeters.value = freshFix.accuracyMeters
+            return freshFix.toGeoPoint()
+        }
+        return null
     }
 
     override fun startNavigation(destination: DestinationCandidate) {
@@ -511,4 +537,8 @@ class GoogleMapsNavigationEngine(
 
     private class OutageHandedOffException :
         CancellationException("Outage handed off to user decision prompt")
+
+    companion object {
+        const val FAST_GEOCODE_BIAS_TIMEOUT_MS: Long = 2_000L
+    }
 }

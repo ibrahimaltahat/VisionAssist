@@ -67,6 +67,10 @@ sealed interface MapsApiResult<out T> {
 interface MapsApiPort {
     val hasApiKey: Boolean
     suspend fun geocodeDestination(query: String): MapsApiResult<DestinationCandidate>
+    suspend fun geocodeDestination(
+        query: String,
+        userLocation: GeoPoint?
+    ): MapsApiResult<DestinationCandidate> = geocodeDestination(query)
     suspend fun fetchWalkingRoute(
         origin: GeoPoint,
         destination: DestinationCandidate
