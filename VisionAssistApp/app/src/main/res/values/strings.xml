@@ -70,4 +70,5 @@
     <string name="cd_camera_minimize">Minimize live camera preview back to corner</string>
     <string name="cd_recenter_map">Re-center map on current location or route</string>
     <string name="status_map_key_unavailable">Map unavailable — MAPS_API_KEY not configured</string>
+    <string name="status_map_unavailable">Map unavailable — check internet or API key (offline vision active)</string>
 </resources>

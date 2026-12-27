@@ -74,6 +74,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -752,24 +753,30 @@ private fun VisionAssistMainScreen(
 
     val safeInsets = WindowInsets.safeDrawing.asPaddingValues()
     val topMapContentPadding = (safeInsets.calculateTopPadding() + 116.dp).coerceAtMost(180.dp)
+    val rightMapContentPadding = safeInsets.calculateRightPadding(LayoutDirection.Ltr) + 140.dp
     val bottomMapContentPadding = (safeInsets.calculateBottomPadding() + measuredBottomCardHeightDp + 16.dp)
         .coerceIn(160.dp, 280.dp)
+    val mapLanguageCode = if (voiceController.localeConfig.isArabic) "ar" else "en"
+    val topMapPaddingPx = with(density) { topMapContentPadding.roundToPx() }
+    val rightMapPaddingPx = with(density) { rightMapContentPadding.roundToPx() }
+    val bottomMapPaddingPx = with(density) { bottomMapContentPadding.roundToPx() }
 
     val expandCameraDescription = stringResource(R.string.cd_camera_pip_expand)
     val minimizeCameraDescription = stringResource(R.string.cd_camera_minimize)
     val pipShape = RoundedCornerShape(16.dp)
 
     Box(modifier = Modifier.fillMaxSize()) {
-        // Layer 1 (Background — Full Screen): Live Google Map with route polyline and markers.
+        // Layer 1 (Background — Full Screen): Live Google Map via Maps JavaScript API in WebView.
         NavigationMapCanvas(
-            mapsApiKeyConfigured = mapsApiKeyConfigured,
-            locationGranted = locationGranted,
+            apiKey = BuildConfig.MAPS_API_KEY,
+            languageCode = mapLanguageCode,
+            networkHealthy = networkHealthy,
             activeRoute = activeRoute,
             userLocation = displayedUserLocation,
-            isSessionActive = isSessionActive,
-            bottomContentPadding = bottomMapContentPadding,
-            topContentPadding = topMapContentPadding,
             recenterSignal = recenterSignal,
+            topPaddingPx = topMapPaddingPx,
+            rightPaddingPx = rightMapPaddingPx,
+            bottomPaddingPx = bottomMapPaddingPx,
             modifier = Modifier.fillMaxSize()
         )
 
