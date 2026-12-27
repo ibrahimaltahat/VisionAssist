@@ -106,3 +106,21 @@ interface NetworkMonitorPort {
     fun startMonitoring()
     fun stopMonitoring()
 }
+
+/**
+ * Pure Kotlin port supplying the rear camera's True-North heading in degrees [0.0, 360.0),
+ * or null when sensors are unavailable / not yet stabilized (NFR-05: transient in-memory only).
+ */
+interface HeadingPort {
+    val currentHeadingDegrees: StateFlow<Double?>
+    fun start()
+    fun updateLocationForDeclination(point: GeoPoint) = Unit
+    fun stop()
+}
+
+object NoOpHeadingPort : HeadingPort {
+    private val empty = kotlinx.coroutines.flow.MutableStateFlow<Double?>(null)
+    override val currentHeadingDegrees: StateFlow<Double?> = empty
+    override fun start() = Unit
+    override fun stop() = Unit
+}

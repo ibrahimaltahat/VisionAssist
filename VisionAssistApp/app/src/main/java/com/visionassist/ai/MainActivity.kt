@@ -98,6 +98,7 @@ import com.visionassist.ai.fault.NavigationOutageState
 import com.visionassist.ai.fault.OutageRecoveryPhase
 import com.visionassist.ai.fault.PermissionFaultHandler
 import com.visionassist.ai.fault.ThermalThrottleState
+import com.visionassist.ai.navigation.AndroidCameraHeadingProvider
 import com.visionassist.ai.navigation.AndroidLocationProvider
 import com.visionassist.ai.navigation.GeoPoint
 import com.visionassist.ai.navigation.GoogleMapsApiClient
@@ -190,6 +191,10 @@ class MainActivity : ComponentActivity() {
         AndroidLocationProvider(context = applicationContext)
     }
 
+    private val cameraHeadingProvider by lazy {
+        AndroidCameraHeadingProvider(applicationContext)
+    }
+
     private val navigationEngine by lazy {
         GoogleMapsNavigationEngine(
             mapsApiPort = mapsApiClient,
@@ -197,7 +202,8 @@ class MainActivity : ComponentActivity() {
             networkMonitor = networkMonitor,
             audioPriorityManager = audioPriorityManager,
             faultHandler = faultHandler,
-            localeConfig = localeConfig
+            localeConfig = localeConfig,
+            headingPort = cameraHeadingProvider
         )
     }
 
@@ -469,6 +475,7 @@ class MainActivity : ComponentActivity() {
         faultHandler.stopThermalMonitoring()
         voiceController.shutdown()
         navigationEngine.stopNavigation()
+        cameraHeadingProvider.stop()
         visionPipeline.shutdown()
         audioPriorityManager.shutdown()
         stopForegroundSessionService()

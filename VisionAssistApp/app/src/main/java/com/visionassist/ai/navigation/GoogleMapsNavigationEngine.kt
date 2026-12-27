@@ -29,7 +29,8 @@ class GoogleMapsNavigationEngine(
     private val localeConfig: VoiceLocaleConfig = VoiceLocaleConfig.EN_US,
     private val routeTracker: RouteProgressTracker = RouteProgressTracker(localeConfig),
     private val reconnectDelayMs: Long = PermissionFaultHandler.DEFAULT_RECONNECT_DELAY_MS,
-    private val originTimeoutMs: Long = LocationPort.DEFAULT_ORIGIN_TIMEOUT_MS
+    private val originTimeoutMs: Long = LocationPort.DEFAULT_ORIGIN_TIMEOUT_MS,
+    private val headingPort: HeadingPort = NoOpHeadingPort
 ) : NavigationEngine {
 
     private val _isNavigating = MutableStateFlow(false)
@@ -190,145 +191,161 @@ class GoogleMapsNavigationEngine(
             return
         }
 
-        val originFix = acquireInitialOrigin(onOutageAwaitingDecision) ?: run {
-            _isNavigating.value = false
-            return
-        }
+        headingPort.start()
+        try {
+            val originFix = acquireInitialOrigin(onOutageAwaitingDecision) ?: run {
+                _isNavigating.value = false
+                return
+            }
+            headingPort.updateLocationForDeclination(originFix.toGeoPoint())
 
-        val initialRoute = fetchRouteWithRecovery(
-            origin = originFix.toGeoPoint(),
-            destination = destination,
-            onOutageAwaitingDecision = onOutageAwaitingDecision
-        ) ?: run {
-            _isNavigating.value = false
-            return
-        }
+            val initialRoute = fetchRouteWithRecovery(
+                origin = originFix.toGeoPoint(),
+                destination = destination,
+                onOutageAwaitingDecision = onOutageAwaitingDecision
+            ) ?: run {
+                _isNavigating.value = false
+                return
+            }
 
-        activateRoute(initialRoute, preserveRerouteCooldown = false)
+            activateRoute(initialRoute, preserveRerouteCooldown = false)
 
-        // Track continuous GPS stream while watching for simulated or real provider outages.
-        while (_isNavigating.value) {
-            var outageFaultToRecover: NavigationFaultType? = null
-            var reachedArrival = false
-            var streamEndedCleanly = false
+            // Track continuous GPS stream while watching for simulated or real provider outages.
+            while (_isNavigating.value) {
+                var outageFaultToRecover: NavigationFaultType? = null
+                var reachedArrival = false
+                var streamEndedCleanly = false
 
-            coroutineScope {
-                val collectorJob = launch {
-                    locationPort.locationUpdates().collect { update ->
-                        when (update) {
-                            is LocationUpdate.PermissionDenied -> {
-                                val prompt = faultHandler.onLocationPermissionResult(false)
-                                    ?: localeConfig.locationPermissionRequiredPrompt
-                                audioPriorityManager.announceSystemPrompt(prompt, flush = false)
-                                _isNavigating.value = false
-                                streamEndedCleanly = true
-                                return@collect
-                            }
+                coroutineScope {
+                    val collectorJob = launch {
+                        locationPort.locationUpdates().collect { update ->
+                            when (update) {
+                                is LocationUpdate.PermissionDenied -> {
+                                    val prompt = faultHandler.onLocationPermissionResult(false)
+                                        ?: localeConfig.locationPermissionRequiredPrompt
+                                    audioPriorityManager.announceSystemPrompt(prompt, flush = false)
+                                    _isNavigating.value = false
+                                    streamEndedCleanly = true
+                                    return@collect
+                                }
 
-                            is LocationUpdate.ProviderUnavailable -> {
-                                outageFaultToRecover = NavigationFaultType.GPS
-                                throw OutageInterruptException(NavigationFaultType.GPS)
-                            }
+                                is LocationUpdate.ProviderUnavailable -> {
+                                    outageFaultToRecover = NavigationFaultType.GPS
+                                    throw OutageInterruptException(NavigationFaultType.GPS)
+                                }
 
-                            is LocationUpdate.Fix -> {
-                                val fix = update.fix
-                                _gpsAccuracyMeters.value = fix.accuracyMeters
-                                _lastKnownLocation.value = fix
+                                is LocationUpdate.Fix -> {
+                                    val fix = update.fix
+                                    _gpsAccuracyMeters.value = fix.accuracyMeters
+                                    _lastKnownLocation.value = fix
+                                    val currentHeading = headingPort.currentHeadingDegrees.value
 
-                                when (val progress = routeTracker.onLocationFix(fix)) {
-                                    is RouteProgressUpdate.RejectedLowAccuracy -> Unit
-                                    RouteProgressUpdate.NoActiveRoute -> Unit
-                                    is RouteProgressUpdate.Arrived -> {
-                                        _arrivedDestination.value = destination
-                                        _remainingSteps.value = 0
-                                        _isOffRoute.value = false
-                                        _isNavigating.value = false
-                                        reachedArrival = true
-                                        throw ArrivalInterruptException()
-                                    }
+                                    when (
+                                        val progress = routeTracker.onLocationFix(
+                                            fix = fix,
+                                            cameraHeadingDegrees = currentHeading
+                                        )
+                                    ) {
+                                        is RouteProgressUpdate.RejectedLowAccuracy -> Unit
+                                        RouteProgressUpdate.NoActiveRoute -> Unit
+                                        is RouteProgressUpdate.Arrived -> {
+                                            _arrivedDestination.value = destination
+                                            _remainingSteps.value = 0
+                                            _isOffRoute.value = false
+                                            _isNavigating.value = false
+                                            reachedArrival = true
+                                            throw ArrivalInterruptException()
+                                        }
 
-                                    is RouteProgressUpdate.Progress -> {
-                                        _currentStepInstruction.value = progress.currentStep.instruction
-                                        _remainingSteps.value = progress.remainingSteps
-                                        _isOffRoute.value = progress.isOffRoute
-
-                                        if (progress.shouldReroute) {
-                                            audioPriorityManager.enqueueNavigationCue(localeConfig.reroutingPrompt)
-                                            val rerouted = fetchRouteWithRecovery(
-                                                origin = fix.toGeoPoint(),
-                                                destination = destination,
-                                                onOutageAwaitingDecision = onOutageAwaitingDecision
+                                        is RouteProgressUpdate.Progress -> {
+                                            _currentStepInstruction.value = routeTracker.resolveStepInstruction(
+                                                step = progress.currentStep,
+                                                userPoint = fix.toGeoPoint(),
+                                                cameraHeadingDegrees = currentHeading
                                             )
-                                            if (rerouted != null) {
-                                                activateRoute(rerouted, preserveRerouteCooldown = true)
-                                            } else {
-                                                _isNavigating.value = false
-                                                streamEndedCleanly = true
-                                                throw OutageHandedOffException()
+                                            _remainingSteps.value = progress.remainingSteps
+                                            _isOffRoute.value = progress.isOffRoute
+
+                                            if (progress.shouldReroute) {
+                                                audioPriorityManager.enqueueNavigationCue(localeConfig.reroutingPrompt)
+                                                val rerouted = fetchRouteWithRecovery(
+                                                    origin = fix.toGeoPoint(),
+                                                    destination = destination,
+                                                    onOutageAwaitingDecision = onOutageAwaitingDecision
+                                                )
+                                                if (rerouted != null) {
+                                                    activateRoute(rerouted, preserveRerouteCooldown = true)
+                                                } else {
+                                                    _isNavigating.value = false
+                                                    streamEndedCleanly = true
+                                                    throw OutageHandedOffException()
+                                                }
+                                            } else if (progress.spokenCue != null) {
+                                                audioPriorityManager.enqueueNavigationCue(progress.spokenCue)
                                             }
-                                        } else if (progress.spokenCue != null) {
-                                            audioPriorityManager.enqueueNavigationCue(progress.spokenCue)
                                         }
                                     }
                                 }
                             }
                         }
+                        streamEndedCleanly = true
                     }
-                    streamEndedCleanly = true
+
+                    val simulatedOutageWatcher = launch {
+                        faultHandler.simulatedOutageActive.first { it }
+                        outageFaultToRecover = NavigationFaultType.GPS
+                        collectorJob.cancel(OutageInterruptException(NavigationFaultType.GPS))
+                    }
+
+                    try {
+                        collectorJob.join()
+                    } finally {
+                        simulatedOutageWatcher.cancel()
+                    }
                 }
 
-                val simulatedOutageWatcher = launch {
-                    faultHandler.simulatedOutageActive.first { it }
-                    outageFaultToRecover = NavigationFaultType.GPS
-                    collectorJob.cancel(OutageInterruptException(NavigationFaultType.GPS))
-                }
-
-                try {
-                    collectorJob.join()
-                } finally {
-                    simulatedOutageWatcher.cancel()
-                }
-            }
-
-            if (reachedArrival) {
-                onArrived()
-                return
-            }
-
-            val faultType = outageFaultToRecover
-            if (faultType != null) {
-                val outcome = faultHandler.executeBoundedReconnection(
-                    faultType = faultType,
-                    reason = "Active navigation ${faultType.name} outage detected.",
-                    attemptReconnect = {
-                        if (faultHandler.simulatedOutageActive.value) {
-                            false
-                        } else {
-                            val fix = locationPort.getCurrentLocation(originTimeoutMs)
-                            val valid = fix != null &&
-                                fix.accuracyMeters <= RouteProgressTracker.MAX_ACCEPTED_GPS_ACCURACY_METERS
-                            if (valid) {
-                                _gpsAccuracyMeters.value = fix.accuracyMeters
-                                _lastKnownLocation.value = fix
-                            }
-                            valid
-                        }
-                    },
-                    onSpeakPrompt = { prompt ->
-                        audioPriorityManager.announceSystemPrompt(prompt, flush = false)
-                    },
-                    retryDelayMs = reconnectDelayMs
-                )
-
-                if (outcome == ReconnectionOutcome.AWAITING_USER_DECISION) {
-                    _isNavigating.value = false
-                    onOutageAwaitingDecision(faultType)
+                if (reachedArrival) {
+                    onArrived()
                     return
                 }
-                // Recovered -> loop re-subscribes to locationUpdates() seamlessly.
-            } else if (streamEndedCleanly) {
-                return
+
+                val faultType = outageFaultToRecover
+                if (faultType != null) {
+                    val outcome = faultHandler.executeBoundedReconnection(
+                        faultType = faultType,
+                        reason = "Active navigation ${faultType.name} outage detected.",
+                        attemptReconnect = {
+                            if (faultHandler.simulatedOutageActive.value) {
+                                false
+                            } else {
+                                val fix = locationPort.getCurrentLocation(originTimeoutMs)
+                                val valid = fix != null &&
+                                    fix.accuracyMeters <= RouteProgressTracker.MAX_ACCEPTED_GPS_ACCURACY_METERS
+                                if (valid) {
+                                    _gpsAccuracyMeters.value = fix.accuracyMeters
+                                    _lastKnownLocation.value = fix
+                                }
+                                valid
+                            }
+                        },
+                        onSpeakPrompt = { prompt ->
+                            audioPriorityManager.announceSystemPrompt(prompt, flush = false)
+                        },
+                        retryDelayMs = reconnectDelayMs
+                    )
+
+                    if (outcome == ReconnectionOutcome.AWAITING_USER_DECISION) {
+                        _isNavigating.value = false
+                        onOutageAwaitingDecision(faultType)
+                        return
+                    }
+                    // Recovered -> loop re-subscribes to locationUpdates() seamlessly.
+                } else if (streamEndedCleanly) {
+                    return
+                }
             }
+        } finally {
+            headingPort.stop()
         }
     }
 
@@ -495,9 +512,19 @@ class GoogleMapsNavigationEngine(
         _isOffRoute.value = false
         val firstStep = route.steps.firstOrNull()
         if (firstStep != null) {
-            _currentStepInstruction.value = firstStep.instruction
+            val currentHeading = headingPort.currentHeadingDegrees.value
+            _currentStepInstruction.value = routeTracker.resolveStepInstruction(
+                step = firstStep,
+                userPoint = route.origin,
+                cameraHeadingDegrees = currentHeading
+            )
             _remainingSteps.value = firstStep.initialSteps
-            val initialCue = routeTracker.formatStepCue(firstStep, firstStep.initialSteps)
+            val initialCue = routeTracker.formatStepCue(
+                step = firstStep,
+                remainingSteps = firstStep.initialSteps,
+                userPoint = route.origin,
+                cameraHeadingDegrees = currentHeading
+            )
             audioPriorityManager.enqueueNavigationCue(initialCue)
         }
     }
@@ -505,7 +532,19 @@ class GoogleMapsNavigationEngine(
     override fun emitSimulatedNextCue(): String? = repeatCurrentCue()
 
     override fun repeatCurrentCue(): String? {
-        val cue = routeTracker.currentCueText() ?: return null
+        val userPoint = _lastKnownLocation.value?.toGeoPoint() ?: _activeRoute.value?.origin
+        val currentHeading = headingPort.currentHeadingDegrees.value
+        val cue = routeTracker.currentCueText(
+            userPoint = userPoint,
+            cameraHeadingDegrees = currentHeading
+        ) ?: return null
+        routeTracker.currentStep?.let { step ->
+            _currentStepInstruction.value = routeTracker.resolveStepInstruction(
+                step = step,
+                userPoint = userPoint,
+                cameraHeadingDegrees = currentHeading
+            )
+        }
         audioPriorityManager.enqueueNavigationCue(cue)
         return cue
     }
@@ -518,6 +557,7 @@ class GoogleMapsNavigationEngine(
      * Disposes all transient route, step, and GPS coordinate data in memory on Join (NFR-05, Section 7.1).
      */
     fun clearTransientState() {
+        headingPort.stop()
         _isNavigating.value = false
         _activeDestination.value = null
         _activeRoute.value = null

@@ -4,6 +4,7 @@ import com.visionassist.ai.audio.ConcisenessGate
 import com.visionassist.ai.core.Clock
 import com.visionassist.ai.core.MonotonicClock
 import com.visionassist.ai.core.VoiceLocaleConfig
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.round
@@ -129,6 +130,237 @@ object RouteGeometry {
         }
         return minDistance
     }
+
+    /**
+     * Normalizes an azimuth/bearing angle in degrees strictly into [0.0, 360.0).
+     */
+    fun normalizeBearingDegrees(degrees: Double): Double {
+        if (!degrees.isFinite()) return 0.0
+        val mod = ((degrees % 360.0) + 360.0) % 360.0
+        return if (mod >= 360.0 || mod == -0.0) 0.0 else mod
+    }
+
+    /**
+     * Initial True-North forward azimuth in degrees [0.0, 360.0) from [from] toward [to].
+     */
+    fun initialBearingDegrees(from: GeoPoint, to: GeoPoint): Double {
+        val lat1 = Math.toRadians(from.latitude)
+        val lat2 = Math.toRadians(to.latitude)
+        val dLng = Math.toRadians(to.longitude - from.longitude)
+        val y = sin(dLng) * cos(lat2)
+        val x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dLng)
+        return normalizeBearingDegrees(Math.toDegrees(atan2(y, x)))
+    }
+
+    /**
+     * Signed turn delta in degrees (-180.0, 180.0] from [cameraHeadingDegrees] to [targetBearingDegrees]
+     * (+ = turn right, - = turn left).
+     */
+    fun relativeBearingDegrees(
+        targetBearingDegrees: Double,
+        cameraHeadingDegrees: Double
+    ): Double {
+        val diff = normalizeBearingDegrees(targetBearingDegrees - cameraHeadingDegrees)
+        return if (diff > 180.0) diff - 360.0 else diff
+    }
+
+    /**
+     * Computes the True-North bearing toward the next meaningful point along [step] from [userPoint]:
+     * first polyline point >= 3.0 m away, otherwise [RouteStep.endLocation] if >= 1.0 m away.
+     */
+    fun stepTargetBearingDegrees(userPoint: GeoPoint, step: RouteStep): Double? {
+        val lookahead = step.polylinePoints.firstOrNull { pt ->
+            haversineMeters(userPoint, pt) >= STEP_LOOKAHEAD_MIN_METERS
+        }
+        if (lookahead != null) {
+            return initialBearingDegrees(userPoint, lookahead)
+        }
+        return if (haversineMeters(userPoint, step.endLocation) >= STEP_END_MIN_METERS) {
+            initialBearingDegrees(userPoint, step.endLocation)
+        } else {
+            null
+        }
+    }
+
+    private const val STEP_LOOKAHEAD_MIN_METERS: Double = 3.0
+    private const val STEP_END_MIN_METERS: Double = 1.0
+}
+
+/**
+ * 8-sector camera-relative walking turn direction buckets derived from signed bearing delta.
+ */
+enum class RelativeTurnDirection {
+    STRAIGHT,
+    SLIGHT_RIGHT,
+    RIGHT,
+    SHARP_RIGHT,
+    SLIGHT_LEFT,
+    LEFT,
+    SHARP_LEFT,
+    TURN_AROUND
+}
+
+/**
+ * Pure Kotlin rewriter that converts absolute cardinal walking instructions (Arabic & English)
+ * into rear-camera-relative directions while preserving road/destination suffixes and leaving
+ * already-relative instructions untouched.
+ */
+object CardinalInstructionRewriter {
+
+    private val ARABIC_CARDINAL_PREFIX_REGEX = Regex(
+        pattern = "^(?:(?:اتجه|توجه|سر|سير|امش|امشي|استمر|تقدم|ابدا\\s+السير|تابع\\s+السير|واصل\\s+السير|استمر\\s+في\\s+السير)\\s+)?" +
+            "(?:(?:نحو|باتجاه|في\\s+اتجاه|الى|الي)\\s+)?" +
+            "(?:(?:ال|لل)?(?:شمالا?|جنوبا?)[\\s-]+(?:ال)?(?:شرقي|غربي|شرقا?|غربا?)|" +
+            "(?:ال|لل)?(?:شمالا?|جنوبا?|شرقا?|غربا?))(?![\\p{L}\\p{N}])"
+    )
+
+    private val ENGLISH_CARDINAL_PREFIX_REGEX = Regex(
+        pattern = "^(?:(?:continue\\s+walking|continue\\s+heading|head|walk|go|continue|proceed|follow)\\s+)?" +
+            "(?:(?:towards?|to)\\s+)?(?:the\\s+)?" +
+            "(?:north[\\s-]?east|north[\\s-]?west|south[\\s-]?east|south[\\s-]?west|north|south|east|west)(?![\\p{L}\\p{N}])",
+        option = RegexOption.IGNORE_CASE
+    )
+
+    private val DUPLICATE_PREPOSITION_REGEX = Regex(
+        pattern = "(?i)^(على|نحو|باتجاه|إلى|الى|في|on|onto|toward|towards|along)\\s+\\1(?![\\p{L}\\p{N}])"
+    )
+
+    private val WHITESPACE_REGEX = Regex("\\s+")
+
+    fun classifyRelativeTurn(deltaDegrees: Double): RelativeTurnDirection {
+        val delta = RouteGeometry.relativeBearingDegrees(deltaDegrees, 0.0)
+        return when {
+            abs(delta) <= 25.0 -> RelativeTurnDirection.STRAIGHT
+            delta in 25.0..65.0 -> RelativeTurnDirection.SLIGHT_RIGHT
+            delta in 65.0..115.0 -> RelativeTurnDirection.RIGHT
+            delta in 115.0..155.0 -> RelativeTurnDirection.SHARP_RIGHT
+            delta in -65.0..-25.0 -> RelativeTurnDirection.SLIGHT_LEFT
+            delta in -115.0..-65.0 -> RelativeTurnDirection.LEFT
+            delta in -155.0..-115.0 -> RelativeTurnDirection.SHARP_LEFT
+            else -> RelativeTurnDirection.TURN_AROUND
+        }
+    }
+
+    fun containsCardinalDirection(instruction: String): Boolean {
+        val trimmed = instruction.trim()
+        if (trimmed.isEmpty()) return false
+        return findCardinalMatchEndExclusive(trimmed) != null
+    }
+
+    fun rewriteIfCardinal(
+        instruction: String,
+        targetBearingDegrees: Double?,
+        cameraHeadingDegrees: Double?,
+        isArabic: Boolean
+    ): String {
+        val trimmed = instruction.trim()
+        if (trimmed.isEmpty()) return instruction
+        val matchEnd = findCardinalMatchEndExclusive(trimmed) ?: return instruction
+
+        val rawSuffix = trimmed.substring(matchEnd).trim()
+        val normalizedSuffix = WHITESPACE_REGEX.replace(rawSuffix, " ")
+        val cleanedSuffix = DUPLICATE_PREPOSITION_REGEX.replace(normalizedSuffix, "$1").trim()
+
+        val actionPhrase = if (
+            targetBearingDegrees != null &&
+            cameraHeadingDegrees != null &&
+            targetBearingDegrees.isFinite() &&
+            cameraHeadingDegrees.isFinite()
+        ) {
+            val delta = RouteGeometry.relativeBearingDegrees(
+                targetBearingDegrees = targetBearingDegrees,
+                cameraHeadingDegrees = cameraHeadingDegrees
+            )
+            directionPhrase(classifyRelativeTurn(delta), isArabic)
+        } else {
+            if (isArabic) "ابدأ السير" else "Start walking"
+        }
+
+        if (cleanedSuffix.isEmpty()) {
+            return actionPhrase
+        }
+        val startsWithPunctuation = cleanedSuffix[0] in setOf(',', '.', ';', ':', '،', '؛')
+        return if (startsWithPunctuation) {
+            "$actionPhrase$cleanedSuffix"
+        } else {
+            "$actionPhrase $cleanedSuffix"
+        }
+    }
+
+    private fun directionPhrase(direction: RelativeTurnDirection, isArabic: Boolean): String {
+        return if (isArabic) {
+            when (direction) {
+                RelativeTurnDirection.STRAIGHT -> "سر للأمام مباشرة"
+                RelativeTurnDirection.SLIGHT_RIGHT -> "مل قليلاً لليمين"
+                RelativeTurnDirection.RIGHT -> "استدر لليمين"
+                RelativeTurnDirection.SHARP_RIGHT -> "استدر لليمين للخلف"
+                RelativeTurnDirection.SLIGHT_LEFT -> "مل قليلاً لليسار"
+                RelativeTurnDirection.LEFT -> "استدر لليسار"
+                RelativeTurnDirection.SHARP_LEFT -> "استدر لليسار للخلف"
+                RelativeTurnDirection.TURN_AROUND -> "استدر للخلف"
+            }
+        } else {
+            when (direction) {
+                RelativeTurnDirection.STRAIGHT -> "Walk straight ahead"
+                RelativeTurnDirection.SLIGHT_RIGHT -> "Bear slightly right"
+                RelativeTurnDirection.RIGHT -> "Turn right"
+                RelativeTurnDirection.SHARP_RIGHT -> "Turn sharp right"
+                RelativeTurnDirection.SLIGHT_LEFT -> "Bear slightly left"
+                RelativeTurnDirection.LEFT -> "Turn left"
+                RelativeTurnDirection.SHARP_LEFT -> "Turn sharp left"
+                RelativeTurnDirection.TURN_AROUND -> "Turn around"
+            }
+        }
+    }
+
+    private fun findCardinalMatchEndExclusive(trimmedInstruction: String): Int? {
+        val arabicNormalized = normalizeArabicWithIndexMap(trimmedInstruction)
+        ARABIC_CARDINAL_PREFIX_REGEX.find(arabicNormalized.text)?.let { match ->
+            if (match.range.last >= 0 && match.range.last < arabicNormalized.origEndExclusive.size) {
+                return arabicNormalized.origEndExclusive[match.range.last]
+            }
+        }
+        ENGLISH_CARDINAL_PREFIX_REGEX.find(trimmedInstruction)?.let { match ->
+            return match.range.last + 1
+        }
+        return null
+    }
+
+    private data class NormalizedArabic(
+        val text: String,
+        val origEndExclusive: IntArray
+    )
+
+    private fun normalizeArabicWithIndexMap(input: String): NormalizedArabic {
+        val sb = StringBuilder(input.length)
+        val endMap = IntArray(input.length)
+        var outLen = 0
+        for (i in input.indices) {
+            val ch = input[i]
+            if (isArabicDiacriticOrTatweel(ch)) {
+                if (outLen > 0) {
+                    endMap[outLen - 1] = i + 1
+                }
+                continue
+            }
+            val normalizedChar = when (ch) {
+                'أ', 'إ', 'آ', 'ٱ' -> 'ا'
+                else -> ch
+            }
+            sb.append(normalizedChar)
+            endMap[outLen] = i + 1
+            outLen++
+        }
+        return NormalizedArabic(
+            text = sb.toString(),
+            origEndExclusive = endMap.copyOf(outLen)
+        )
+    }
+
+    private fun isArabicDiacriticOrTatweel(ch: Char): Boolean {
+        val code = ch.code
+        return (code in 0x064B..0x065F) || code == 0x0670 || code == 0x0640
+    }
 }
 
 /**
@@ -253,22 +485,62 @@ class RouteProgressTracker(
         arrived = false
     }
 
-    fun formatStepCue(step: RouteStep, remainingSteps: Int): String {
+    fun resolveStepInstruction(
+        step: RouteStep,
+        userPoint: GeoPoint? = null,
+        cameraHeadingDegrees: Double? = null
+    ): String {
+        if (!CardinalInstructionRewriter.containsCardinalDirection(step.instruction)) {
+            return step.instruction
+        }
+        val targetBearing = userPoint?.let { RouteGeometry.stepTargetBearingDegrees(it, step) }
+            ?: RouteGeometry.stepTargetBearingDegrees(step.startLocation, step)
+        return CardinalInstructionRewriter.rewriteIfCardinal(
+            instruction = step.instruction,
+            targetBearingDegrees = targetBearing,
+            cameraHeadingDegrees = cameraHeadingDegrees,
+            isArabic = localeConfig.isArabic
+        )
+    }
+
+    fun formatStepCue(
+        step: RouteStep,
+        remainingSteps: Int,
+        userPoint: GeoPoint? = null,
+        cameraHeadingDegrees: Double? = null
+    ): String {
+        val effectiveInstruction = resolveStepInstruction(
+            step = step,
+            userPoint = userPoint,
+            cameraHeadingDegrees = cameraHeadingDegrees
+        )
         val raw = localeConfig.formatWalkingStepCue(
-            cleanInstruction = step.instruction,
+            cleanInstruction = effectiveInstruction,
             remainingSteps = remainingSteps,
             maxWords = ConcisenessGate.MAX_WORDS
         )
         return ConcisenessGate.enforce(raw, ConcisenessGate.MAX_WORDS)
     }
 
-    fun currentCueText(): String? {
+    fun currentCueText(
+        userPoint: GeoPoint? = null,
+        cameraHeadingDegrees: Double? = null
+    ): String? {
         val step = currentStep ?: return null
         val steps = if (latestRemainingSteps > 0) latestRemainingSteps else step.initialSteps
-        return formatStepCue(step, steps)
+        return formatStepCue(
+            step = step,
+            remainingSteps = steps,
+            userPoint = userPoint,
+            cameraHeadingDegrees = cameraHeadingDegrees
+        )
     }
 
-    fun onLocationFix(fix: LocationFix, nowMs: Long = clock.nowMs()): RouteProgressUpdate {
+    fun onLocationFix(
+        fix: LocationFix,
+        nowMs: Long = clock.nowMs(),
+        cameraHeadingDegrees: Double? = null
+    ): RouteProgressUpdate {
         if (!fix.accuracyMeters.isFinite() ||
             fix.accuracyMeters < 0.0f ||
             fix.accuracyMeters > MAX_ACCEPTED_GPS_ACCURACY_METERS
@@ -352,7 +624,12 @@ class RouteProgressTracker(
         val spokenCue = if (shouldSpeakCue) {
             lastAnnouncedStepIndex = currentStepIndex
             lastAnnouncedRemainingSteps = remainingSteps
-            formatStepCue(activeStep, remainingSteps)
+            formatStepCue(
+                step = activeStep,
+                remainingSteps = remainingSteps,
+                userPoint = userPoint,
+                cameraHeadingDegrees = cameraHeadingDegrees
+            )
         } else {
             null
         }
