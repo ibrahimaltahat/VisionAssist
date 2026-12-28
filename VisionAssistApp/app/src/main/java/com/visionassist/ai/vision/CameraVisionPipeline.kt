@@ -34,7 +34,7 @@ import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Stateless CameraX + YOLO11s NCNN real-time Vision Pipeline (TECH_SPEC Items 5, 9, 10, 12, 16).
+ * Stateless CameraX + YOLO26n NCNN real-time Vision Pipeline (TECH_SPEC Items 5, 9, 10, 12, 16).
  *
  * - Captures transient 640x480 RGBA_8888 frames in memory (zero disk writes, NFR-05).
  * - Uses STRATEGY_KEEP_ONLY_LATEST and closes every ImageProxy in a finally block.
@@ -104,7 +104,7 @@ class CameraVisionPipeline(
                 starting.set(false)
                 val prompt = faultHandler.reportYoloFault(
                     source = FaultSource.YOLO_MODEL,
-                    message = "Failed to initialize YOLO11s NCNN native engine.",
+                    message = "Failed to initialize YOLO26n NCNN native engine.",
                     recoverable = false
                 )
                 audioPriorityManager.announceSystemPrompt(prompt, flush = false)
@@ -248,7 +248,7 @@ class CameraVisionPipeline(
             if (nativeOutput == null) {
                 faultHandler.reportYoloFault(
                     source = FaultSource.YOLO_INFERENCE,
-                    message = "Native YOLO11s inference returned null output.",
+                    message = "Native YOLO26n inference returned null output.",
                     recoverable = true
                 )
                 return

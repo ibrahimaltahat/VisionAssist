@@ -26,7 +26,7 @@ interface YoloDetector {
 }
 
 /**
- * Thread-safe Kotlin wrapper around YoloNcnnNative managing the native YOLO11s NCNN handle.
+ * Thread-safe Kotlin wrapper around YoloNcnnNative managing the native YOLO26n NCNN handle.
  */
 class YoloNcnnDetector(
     private val paramAssetPath: String = DEFAULT_PARAM_ASSET_PATH,
@@ -89,8 +89,8 @@ class YoloNcnnDetector(
     }
 
     companion object {
-        const val DEFAULT_PARAM_ASSET_PATH = "yolo11s/model.ncnn.param"
-        const val DEFAULT_BIN_ASSET_PATH = "yolo11s/model.ncnn.bin"
+        const val DEFAULT_PARAM_ASSET_PATH = "yolo26n/model.ncnn.param"
+        const val DEFAULT_BIN_ASSET_PATH = "yolo26n/model.ncnn.bin"
         private const val FIELDS_PER_DETECTION = 6
 
         internal fun parsePackedOutput(packed: FloatArray): NativeInferenceOutput? {

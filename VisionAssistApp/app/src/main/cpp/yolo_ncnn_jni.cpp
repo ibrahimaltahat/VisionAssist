@@ -19,12 +19,12 @@ namespace {
 
 constexpr const char* kLogTag = "VisionAssistYoloJni";
 
-// Verified directly from assets/yolo11s/model.ncnn.param & metadata.yaml:
-// - Input blob:  "in0"  (3 x 416 x 416 RGB normalized by 1/255.0f)
-// - Output blob: "out0" (2D ncnn::Mat with h = 84 [4 bbox + 80 sigmoid class probs], w = 3549 anchors)
+// Verified directly from assets/yolo26n/model.ncnn.param & metadata.yaml:
+// - Input blob:  "in0"  (3 x 640 x 640 RGB normalized by 1/255.0f)
+// - Output blob: "out0" (2D ncnn::Mat with h = 84 [4 bbox + 80 sigmoid class probs], w = 8400 anchors)
 constexpr const char* kInputBlobName = "in0";
 constexpr const char* kOutputBlobName = "out0";
-constexpr int kModelInputSize = 416;
+constexpr int kModelInputSize = 640;
 constexpr int kNumClasses = 80;
 constexpr int kExpectedChannels = 4 + kNumClasses;
 constexpr int kFieldsPerDetection = 6; // classId, confidence, xMin, yMin, xMax, yMax
@@ -162,7 +162,7 @@ Java_com_visionassist_ai_vision_YoloNcnnNative_nativeInit(
         __android_log_print(
             ANDROID_LOG_ERROR,
             kLogTag,
-            "Failed to load YOLO11s NCNN model (paramRet=%d, modelRet=%d)",
+            "Failed to load YOLO26n NCNN model (paramRet=%d, modelRet=%d)",
             paramRet,
             modelRet
         );
@@ -249,7 +249,7 @@ Java_com_visionassist_ai_vision_YoloNcnnNative_nativeDetectRgba(
         uprightPixels = ctx->rotateBuffer.data();
     }
 
-    // 2. Letterbox resize RGBA -> RGB into 416x416 with Ultralytics gray padding (114.0f) and 1/255 norm.
+    // 2. Letterbox resize RGBA -> RGB into 640x640 with Ultralytics gray padding (114.0f) and 1/255 norm.
     const float scale = std::min(
         static_cast<float>(kModelInputSize) / static_cast<float>(uprightW),
         static_cast<float>(kModelInputSize) / static_cast<float>(uprightH)
@@ -307,9 +307,9 @@ Java_com_visionassist_ai_vision_YoloNcnnNative_nativeDetectRgba(
         return nullptr;
     }
 
-    // 4. Decode YOLO11s output tensor.
-    // Verified layout from model.ncnn.param: out.dims == 2, out.h == 84, out.w == 3549.
-    // Rows 0..3: [cx, cy, bw, bh] in 416x416 pixel space (DFL & strides already applied in graph).
+    // 4. Decode YOLO26n output tensor.
+    // Verified layout from model.ncnn.param: out.dims == 2, out.h == 84, out.w == 8400.
+    // Rows 0..3: [cx, cy, bw, bh] in 640x640 pixel space (anchor points & strides already applied in graph).
     // Rows 4..83: sigmoid-activated class probabilities for 80 COCO classes.
     std::vector<RawDetection> candidates;
     if (out.dims == 2 && out.h >= kExpectedChannels && out.w > 0) {
@@ -336,13 +336,13 @@ Java_com_visionassist_ai_vision_YoloNcnnNative_nativeDetectRgba(
 
             for (int c = 0; c < numClasses; ++c) {
                 const float score = classRows[c][i];
-                if (score > bestScore) {
+                if (std::isfinite(score) && score > bestScore) {
                     bestScore = score;
                     bestClass = c;
                 }
             }
 
-            if (bestClass < 0 || bestScore < confThreshold) {
+            if (bestClass < 0 || !std::isfinite(bestScore) || bestScore < confThreshold) {
                 continue;
             }
 
@@ -350,6 +350,11 @@ Java_com_visionassist_ai_vision_YoloNcnnNative_nativeDetectRgba(
             const float cy = cyRow[i];
             const float bw = bwRow[i];
             const float bh = bhRow[i];
+            if (!std::isfinite(cx) || !std::isfinite(cy) ||
+                !std::isfinite(bw) || !std::isfinite(bh) ||
+                bw <= 0.0f || bh <= 0.0f) {
+                continue;
+            }
 
             const float x1Pad = cx - bw * 0.5f;
             const float y1Pad = cy - bh * 0.5f;
