@@ -57,7 +57,7 @@ interface SttPort {
     fun shutdown()
 
     companion object {
-        const val DEFAULT_STT_TIMEOUT_MS: Long = 10_000L
+        const val DEFAULT_STT_TIMEOUT_MS: Long = 15_000L
     }
 }
 

@@ -9,6 +9,8 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -27,6 +29,13 @@ class AndroidSttEngine(
     @Volatile
     private var activeRecognizer: SpeechRecognizer? = null
 
+    private val listenCancelled = AtomicBoolean(false)
+
+    private data class SingleAttemptOutcome(
+        val result: SttResult,
+        val speechStarted: Boolean
+    )
+
     override fun isAvailable(): Boolean {
         return try {
             SpeechRecognizer.isRecognitionAvailable(context.applicationContext)
@@ -43,14 +52,63 @@ class AndroidSttEngine(
             )
         }
 
-        val result = withTimeoutOrNull(timeoutMs) {
-            withContext(Dispatchers.Main.immediate) {
-                listenOnMainThread(locale)
+        listenCancelled.set(false)
+
+        // Allow speaker TTS tail to decay and Vosk AudioRecord to release mic hardware
+        // without consuming the user's listening timeout budget.
+        delay(STT_STABILIZATION_DELAY_MS)
+
+        if (listenCancelled.get()) {
+            return SttResult.NoMatchOrTimeout
+        }
+
+        val deadlineMs = monotonicNowMs() + timeoutMs
+        val result: SttResult? = withTimeoutOrNull(timeoutMs) {
+            var silentRestarts = 0
+            var finalResult: SttResult = SttResult.NoMatchOrTimeout
+            while (true) {
+                val attemptRemainingMs = deadlineMs - monotonicNowMs()
+                if (attemptRemainingMs <= 0L || listenCancelled.get()) {
+                    finalResult = SttResult.NoMatchOrTimeout
+                    break
+                }
+
+                val outcome = withTimeoutOrNull(attemptRemainingMs) {
+                    withContext(Dispatchers.Main.immediate) {
+                        listenOnMainThread(locale)
+                    }
+                }
+
+                if (outcome == null) {
+                    withContext(NonCancellable + Dispatchers.Main.immediate) {
+                        destroyActiveRecognizer()
+                    }
+                    finalResult = SttResult.NoMatchOrTimeout
+                    break
+                }
+
+                if (outcome.result is SttResult.NoMatchOrTimeout && !listenCancelled.get()) {
+                    val remainingAfterAttemptMs = deadlineMs - monotonicNowMs()
+                    if (shouldSilentlyRestartStt(
+                            speechStarted = outcome.speechStarted,
+                            remainingMs = remainingAfterAttemptMs,
+                            silentRestarts = silentRestarts
+                        )
+                    ) {
+                        silentRestarts++
+                        delay(SILENT_RESTART_DELAY_MS)
+                        continue
+                    }
+                }
+
+                finalResult = outcome.result
+                break
             }
+            finalResult
         }
 
         if (result == null) {
-            withContext(Dispatchers.Main.immediate) {
+            withContext(NonCancellable + Dispatchers.Main.immediate) {
                 destroyActiveRecognizer()
             }
             return SttResult.NoMatchOrTimeout
@@ -58,19 +116,23 @@ class AndroidSttEngine(
         return result
     }
 
-    private suspend fun listenOnMainThread(locale: Locale): SttResult =
+    private suspend fun listenOnMainThread(locale: Locale): SingleAttemptOutcome =
         suspendCancellableCoroutine { continuation ->
             destroyActiveRecognizer()
 
             val finished = AtomicBoolean(false)
+            val speechStarted = AtomicBoolean(false)
             val recognizer = try {
                 SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
             } catch (e: Exception) {
                 if (finished.compareAndSet(false, true)) {
                     continuation.resume(
-                        SttResult.Error(
-                            errorCode = SpeechRecognizer.ERROR_CLIENT,
-                            message = e.message ?: "Failed to create SpeechRecognizer"
+                        SingleAttemptOutcome(
+                            result = SttResult.Error(
+                                errorCode = SpeechRecognizer.ERROR_CLIENT,
+                                message = e.message ?: "Failed to create SpeechRecognizer"
+                            ),
+                            speechStarted = false
                         )
                     )
                 }
@@ -86,7 +148,12 @@ class AndroidSttEngine(
                         activeRecognizer = null
                     }
                     if (continuation.isActive) {
-                        continuation.resume(result)
+                        continuation.resume(
+                            SingleAttemptOutcome(
+                                result = result,
+                                speechStarted = speechStarted.get()
+                            )
+                        )
                     }
                 }
             }
@@ -94,7 +161,9 @@ class AndroidSttEngine(
             recognizer.setRecognitionListener(
                 object : RecognitionListener {
                     override fun onReadyForSpeech(params: Bundle?) = Unit
-                    override fun onBeginningOfSpeech() = Unit
+                    override fun onBeginningOfSpeech() {
+                        speechStarted.set(true)
+                    }
                     override fun onRmsChanged(rmsdB: Float) = Unit
                     override fun onBufferReceived(buffer: ByteArray?) = Unit
                     override fun onEndOfSpeech() = Unit
@@ -138,9 +207,11 @@ class AndroidSttEngine(
 
             continuation.invokeOnCancellation {
                 if (finished.compareAndSet(false, true)) {
-                    destroyRecognizer(recognizer)
                     if (activeRecognizer === recognizer) {
                         activeRecognizer = null
+                    }
+                    runOnMainThread {
+                        destroyRecognizer(recognizer)
                     }
                 }
             }
@@ -155,6 +226,18 @@ class AndroidSttEngine(
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, languageTag)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+                putExtra(
+                    RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS,
+                    SPEECH_INPUT_MIN_LENGTH_MS
+                )
+                putExtra(
+                    RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
+                    SPEECH_INPUT_COMPLETE_SILENCE_MS
+                )
+                putExtra(
+                    RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
+                    SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_MS
+                )
             }
 
             try {
@@ -170,6 +253,7 @@ class AndroidSttEngine(
         }
 
     override fun cancel() {
+        listenCancelled.set(true)
         runOnMainThread {
             val current = activeRecognizer ?: return@runOnMainThread
             try {
@@ -181,6 +265,7 @@ class AndroidSttEngine(
     }
 
     override fun shutdown() {
+        listenCancelled.set(true)
         runOnMainThread {
             destroyActiveRecognizer()
         }
@@ -215,7 +300,27 @@ class AndroidSttEngine(
         }
     }
 
+    private fun monotonicNowMs(): Long = System.nanoTime() / 1_000_000L
+
     companion object {
+        private const val STT_STABILIZATION_DELAY_MS: Long = 250L
+        private const val SILENT_RESTART_DELAY_MS: Long = 150L
+        private const val MIN_REMAINING_MS_FOR_SILENT_RESTART: Long = 2_500L
+        private const val MAX_SILENT_RESTARTS: Int = 2
+        private const val SPEECH_INPUT_MIN_LENGTH_MS: Long = 8_000L
+        private const val SPEECH_INPUT_COMPLETE_SILENCE_MS: Long = 3_500L
+        private const val SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_MS: Long = 3_000L
+
+        internal fun shouldSilentlyRestartStt(
+            speechStarted: Boolean,
+            remainingMs: Long,
+            silentRestarts: Int
+        ): Boolean {
+            return !speechStarted &&
+                remainingMs >= MIN_REMAINING_MS_FOR_SILENT_RESTART &&
+                silentRestarts < MAX_SILENT_RESTARTS
+        }
+
         private fun describeSttError(errorCode: Int): String = when (errorCode) {
             SpeechRecognizer.ERROR_AUDIO -> "Audio recording error"
             SpeechRecognizer.ERROR_CLIENT -> "Client side error"
